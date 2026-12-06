@@ -90,34 +90,37 @@
   }
 }
 
-/* Typora Live-Preview typography inside CodeMirror 6 */
+/* Typora Live-Preview typography inside CodeMirror 6.
+ * CRITICAL CM6 INVARIANT: NEVER use vertical margin (margin-top/margin-bottom) on
+ * .cm-line! CodeMirror's heightMap sums offsetHeight and excludes margins, so any
+ * vertical margin on .cm-line poisons posAtCoords(), mouse selection, and ArrowUp.
+ * Always use padding-top / padding-bottom for vertical breathing room instead. */
 .review-canvas .cm-lp-h {
   color: var(--text-primary);
   font-weight: 600;
   line-height: 1.35 !important;
   letter-spacing: -0.01em;
+  margin: 0 !important;
 }
 
 .review-canvas .cm-lp-h1 {
   font-size: 2.1em;
   border-bottom: 1px solid var(--color-border);
-  padding-bottom: 0.25em !important;
-  margin-top: 0.3em;
-  margin-bottom: 0.35em;
+  padding-top: 0.3em !important;
+  padding-bottom: 0.28em !important;
 }
 
 .review-canvas .cm-lp-h2 {
   font-size: 1.6em;
   border-bottom: 1px solid var(--color-border);
-  padding-bottom: 0.2em !important;
-  margin-top: 0.55em;
-  margin-bottom: 0.3em;
+  padding-top: 0.55em !important;
+  padding-bottom: 0.24em !important;
 }
 
-.review-canvas .cm-lp-h3 { font-size: 1.35em; margin-top: 0.45em; }
-.review-canvas .cm-lp-h4 { font-size: 1.18em; margin-top: 0.35em; }
-.review-canvas .cm-lp-h5 { font-size: 1.06em; }
-.review-canvas .cm-lp-h6 { font-size: 1em; color: var(--text-secondary); }
+.review-canvas .cm-lp-h3 { font-size: 1.35em; padding-top: 0.45em !important; padding-bottom: 0.12em !important; }
+.review-canvas .cm-lp-h4 { font-size: 1.18em; padding-top: 0.35em !important; padding-bottom: 0.08em !important; }
+.review-canvas .cm-lp-h5 { font-size: 1.06em; padding-top: 0.25em !important; }
+.review-canvas .cm-lp-h6 { font-size: 1em; color: var(--text-secondary); padding-top: 0.2em !important; }
 
 .review-canvas .cm-lp-bold {
   font-weight: 600;
@@ -204,6 +207,11 @@
   margin-inline-end: 0.06em;
   cursor: pointer;
   transition: box-shadow 130ms ease, background-color 130ms ease;
+}
+
+.review-canvas .cm-rv-del {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .review-canvas .cm-rv-del-multi {

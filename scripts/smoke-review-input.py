@@ -20,10 +20,13 @@ mod = 'Meta' if sys.platform == 'darwin' else 'Control'
 
 source = (
     '# 权利要求书\n\n'
+    '## 一、独立权利要求\n\n'
     '1. **甲乙丙丁戊己庚辛**\n'
     '2. 甲乙丙丁戊己庚辛\n'
     '3. 甲乙丙丁戊己庚辛\n'
-    '4. 甲乙丙丁戊己庚辛\n'
+    '4. 甲乙丙丁戊己庚辛\n\n'
+    '### 补充说明\n\n'
+    '5. 结束段落。\n'
 )
 
 with tempfile.TemporaryDirectory(prefix='mditor-v440-input-') as tmp, sync_playwright() as pw:
@@ -132,6 +135,41 @@ with tempfile.TemporaryDirectory(prefix='mditor-v440-input-') as tmp, sync_playw
             p.wait_for_timeout(30)
         assert p.evaluate('() => window.app.review.editor.getCurrentDoc()') == doc5
         print('PASS full Cmd+Shift+Z Redo')
+
+        # 7. Exhaustive ArrowDown & ArrowUp across H1/H2/H3 + revisions (must step line-by-line, NEVER teleport!)
+        total_lines = p.evaluate('() => window.app.review.editor.view.state.doc.lines')
+        p.evaluate('() => { const v=window.app.review.editor.view; v.dispatch({selection:{anchor:2}}); v.focus(); }')
+        down = [1]
+        for _ in range(total_lines + 6):
+            p.keyboard.press('ArrowDown')
+            ln = p.evaluate('() => { const s=window.app.review.editor.view.state; return s.doc.lineAt(s.selection.main.head).number; }')
+            if ln != down[-1]:
+                assert ln == down[-1] + 1, f'ArrowDown skipped: {down[-1]} -> {ln}'
+                down.append(ln)
+            if ln == total_lines:
+                break
+        assert down == list(range(1, total_lines + 1)), f'ArrowDown incomplete: {down}'
+        up = [total_lines]
+        for _ in range(total_lines + 6):
+            p.keyboard.press('ArrowUp')
+            ln = p.evaluate('() => { const s=window.app.review.editor.view.state; return s.doc.lineAt(s.selection.main.head).number; }')
+            if ln != up[-1]:
+                assert ln == up[-1] - 1, f'ArrowUp teleported: {up[-1]} -> {ln}'
+                up.append(ln)
+            if ln == 1:
+                break
+        assert up == list(range(total_lines, 0, -1)), f'ArrowUp incomplete: {up}'
+        print('PASS ArrowDown/ArrowUp stepped line-by-line across H1/H2/H3 + revisions with zero teleports')
+
+        # 8. Mouse drag selection starting directly on red <del> widget (must select smoothly, not freeze!)
+        del_box = p.locator('#review-canvas .cm-rv-del').first.bounding_box()
+        p.mouse.move(del_box['x'] + del_box['width'] / 2, del_box['y'] + del_box['height'] / 2)
+        p.mouse.down()
+        p.mouse.move(del_box['x'] + del_box['width'] + 60, del_box['y'] + del_box['height'] / 2, steps=10)
+        p.mouse.up()
+        drag_text = p.evaluate('() => { const v=window.app.review.editor.view; const m=v.state.selection.main; return v.state.sliceDoc(m.from, m.to); }')
+        assert '处理' in drag_text, f'Mouse drag from <del> failed: {drag_text!r}'
+        print('PASS mouse drag selection across red <del> and bold succeeded cleanly')
 
         browser.close()
     finally:

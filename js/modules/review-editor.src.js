@@ -15,6 +15,7 @@ import { syntaxTree } from '@codemirror/language';
 const setBaseDocEffect = StateEffect.define();     // { prevBase, nextBase }
 const setPreviewCleanEffect = StateEffect.define(); // boolean
 const setActiveMarkEffect = StateEffect.define();   // string | null
+const refreshPreviewEffect = StateEffect.define();  // null
 const resetStateEffect = StateEffect.define();      // { baseDoc } (non-undoable document reload)
 
 const baseDocField = StateField.define({
@@ -86,9 +87,10 @@ class DeletedTextWidget extends WidgetType {
         return del;
     }
 
-    ignoreEvent(e) {
-        // Let clicks on the red deleted text open our review card without dragging editor selection
-        return e.type === 'mousedown' || e.type === 'click';
+    ignoreEvent() {
+        // Let CodeMirror natively handle mousedown & drag selection across deleted text
+        // so dragging never freezes; true clicks are detected on mouseup/click via distance.
+        return false;
     }
 }
 
@@ -241,16 +243,18 @@ function buildLivePreviewDecos(view, items) {
         }
     });
 
-    decos.sort((a, b) => a.from - b.from || a.to - b.to);
+    // Sort strictly in CM6 RangeSetBuilder order: from, then startSide (line decos first), then to.
+    decos.sort((a, b) => a.from - b.from || (a.deco.startSide - b.deco.startSide) || (a.to - b.to));
     const builder = new RangeSetBuilder();
     let lastReplaceTo = -1;
     for (const d of decos) {
-        // Guard against overlapping replace decorations
-        const isReplace = d.deco.spec && d.deco.spec.inclusive === undefined && d.deco.startSide > 0 && d.from < d.to;
-        if (d.from < lastReplaceTo) continue;
+        // Only prevent overlapping replace decorations against other replace decorations;
+        // NEVER drop Decoration.mark (like .cm-lp-bold) or Decoration.line!
+        const isReplace = Boolean(d.from < d.to && d.deco.spec && !d.deco.spec.class && !d.deco.spec.attributes);
+        if (isReplace && d.from < lastReplaceTo) continue;
         try {
             builder.add(d.from, d.to, d.deco);
-            if (isReplace) lastReplaceTo = d.to;
+            if (isReplace) lastReplaceTo = Math.max(lastReplaceTo, d.to);
         } catch { /* ignore overlapping syntax edge */ }
     }
     return builder.finish();
@@ -492,8 +496,14 @@ class MditorReviewEditor {
                     if (update.docChanged) this.decorations = this.decorations.map(update.changes);
                     return;
                 }
-                if (update.docChanged || update.selectionSet || update.viewportChanged ||
-                    update.transactions.some(tr => tr.effects.some(e => e.is(setBaseDocEffect) || e.is(resetStateEffect)))) {
+                const structural = update.docChanged || update.viewportChanged ||
+                    update.transactions.some(tr => tr.effects.some(e => e.is(setBaseDocEffect) || e.is(resetStateEffect) || e.is(refreshPreviewEffect)));
+                // Never expand/collapse syntax markers mid-drag or while holding a text selection!
+                // Doing so shifts text horizontally under the pointer and breaks word selection.
+                if (!structural && (self.isPointerDragging || !update.state.selection.main.empty)) {
+                    return;
+                }
+                if (structural || update.selectionSet) {
                     this.decorations = buildLivePreviewDecos(update.view, self.items);
                 }
             }
@@ -524,11 +534,33 @@ class MditorReviewEditor {
             }
         });
 
-        // Container-level listeners reliably capture events on both atomic DeletedTextWidget
-        // (whose ignoreEvent returns true for mousedown/click) and inline cm-rv-ins marks.
+        // Track drag gestures so syntax hiding & hover pills stay rock-steady during text selection,
+        // and only open the accept/reject card on a genuine click (< 5px pointer travel, empty selection).
+        this.isPointerDragging = false;
+        this._downXY = null;
+        this._boundDown = event => {
+            if (event.button === 0) {
+                this.isPointerDragging = true;
+                this._downXY = [event.clientX, event.clientY];
+                self.onMarkLeave?.(null, null, null);
+            }
+        };
+        this._boundUp = () => {
+            if (!this.isPointerDragging) return;
+            this.isPointerDragging = false;
+            if (self.view && !self.view.composing && self.view.state.selection.main.empty) {
+                self.view.dispatch({ effects: refreshPreviewEffect.of(null) });
+            }
+        };
         this._boundClick = event => {
             const target = event.target?.closest?.('[data-rv-id]');
             if (!target) return;
+            if (this._downXY) {
+                const dx = Math.abs(event.clientX - this._downXY[0]);
+                const dy = Math.abs(event.clientY - this._downXY[1]);
+                if (dx > 5 || dy > 5) return;
+            }
+            if (self.view && !self.view.state.selection.main.empty) return;
             if (target.classList.contains('cm-rv-del') || event.altKey) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -536,6 +568,7 @@ class MditorReviewEditor {
             }
         };
         this._boundOver = event => {
+            if (this.isPointerDragging || (event.buttons & 1)) return;
             const target = event.target?.closest?.('[data-rv-id]');
             if (target) self.onMarkHover?.(target.dataset.rvId, target);
         };
@@ -548,6 +581,9 @@ class MditorReviewEditor {
                 }
             }
         };
+        container.addEventListener('mousedown', this._boundDown, true);
+        window.addEventListener('mouseup', this._boundUp, true);
+        window.addEventListener('blur', this._boundUp);
         container.addEventListener('click', this._boundClick);
         container.addEventListener('mouseover', this._boundOver);
         container.addEventListener('mouseout', this._boundOut);
@@ -724,11 +760,18 @@ class MditorReviewEditor {
 
     destroy() {
         if (this.container) {
+            if (this._boundDown) this.container.removeEventListener('mousedown', this._boundDown, true);
             if (this._boundClick) this.container.removeEventListener('click', this._boundClick);
             if (this._boundOver) this.container.removeEventListener('mouseover', this._boundOver);
             if (this._boundOut) this.container.removeEventListener('mouseout', this._boundOut);
         }
-        this._boundClick = this._boundOver = this._boundOut = null;
+        if (this._boundUp) {
+            window.removeEventListener('mouseup', this._boundUp, true);
+            window.removeEventListener('blur', this._boundUp);
+        }
+        this.isPointerDragging = false;
+        this._downXY = null;
+        this._boundDown = this._boundUp = this._boundClick = this._boundOver = this._boundOut = null;
         if (this.view) {
             this.view.destroy();
             this.view = null;

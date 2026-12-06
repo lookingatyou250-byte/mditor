@@ -417,9 +417,13 @@
                     this.dirty = true;
                     this.changeSeq++;
                     this.app._updateWordCount?.(current);
-                    const docName = this.app.elements?.fileName?.textContent || this.path;
-                    const outline = this.app.parser?.extractOutline?.(current, docName);
-                    if (outline) this.app.eventBus.emit('outline:updated', outline);
+                    clearTimeout(this.outlineTimer);
+                    this.outlineTimer = setTimeout(() => {
+                        if (!this.editing || this.path !== this.app.currentFilePath) return;
+                        const docName = this.app.elements?.fileName?.textContent || this.path;
+                        const outline = this.app.parser?.extractOutline?.(this.currentDoc, docName);
+                        if (outline) this.app.eventBus.emit('outline:updated', outline);
+                    }, 280);
                     this._hideHoverPill();
                     this._sync();
                     if (!composing) {
@@ -441,7 +445,8 @@
                 },
                 onMarkLeave: (_id, _target, next) => {
                     if (next && this.hoverPill.contains(next)) return;
-                    this._scheduleHideHoverPill();
+                    if (!_id) this._hideHoverPill();
+                    else this._scheduleHideHoverPill();
                 }
             });
             this.editor.setPreviewClean(this.previewClean);

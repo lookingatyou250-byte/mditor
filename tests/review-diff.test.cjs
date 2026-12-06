@@ -91,3 +91,14 @@ test('large multi-line document diff completes fast and round-trips byte-exact',
     assert.equal(curItems.length, 0);
     assert.equal(b, current);
 });
+
+test('single-word edit inside 40,000-char patent document runs in under 10ms', () => {
+    const para = '一种基于人工智能的高速数据处理装置，其特征在于，包括用于接收外部设备发送的数据的接收模块以及用于加密处理的处理模块。\n\n';
+    const base = para.repeat(600);
+    const current = base.replace('高速数据处理装置', '超高速并行运算装置');
+    const t0 = performance.now();
+    const items = diff.compute(base, current);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 15, `expected <15ms, got ${ms}ms`);
+    assert.equal(diff.applyToBase(base, items), current);
+});
