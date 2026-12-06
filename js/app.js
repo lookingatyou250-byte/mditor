@@ -1192,6 +1192,11 @@ class App {
         this.review?.repaint();
     }
 
+    _hideReviewCanvas() {
+        const rc = document.getElementById('review-canvas');
+        if (rc) rc.style.display = 'none';
+    }
+
     _onFileLoaded(content, fileName) {
         // 清理上一个文档遗留的自动保存定时器
         this._clearAutoSave();
@@ -1871,6 +1876,7 @@ class App {
             this._hideHighlightPicker();
 
             this.elements.content.style.display = 'none';
+            this._hideReviewCanvas();
             this.elements.editorContainer.style.display = 'block';
 
             if (!this.editor && window.MditorEditor) {

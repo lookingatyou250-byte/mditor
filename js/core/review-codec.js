@@ -3,25 +3,52 @@
 // The tagged text is the only copy of the before/after wording. The trailer is
 // deliberately outside the original (including its final newline, if any).
 const { createHash } = require('node:crypto');
-const { validate } = require('../modules/review-model');
+
 const prefix = '<!--mditor-review:', trailer = '\n' + prefix + 'v1:';
-const reserved = text => text.includes(prefix) || /<(?:ins|del)\s+data-mditor-rv\b/i.test(text);
+const reserved = text => typeof text === 'string' && (text.includes(prefix) || /<(?:ins|del)\s+data-mditor-rv\b/i.test(text));
 const invalid = () => { throw new Error('修订标记不完整、已被更改或版本未知；已保留原文件。'); };
 const hash = (body, rows) => createHash('sha256').update(body).update('\0').update(JSON.stringify(rows)).digest('hex');
 const escape = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const unescape = s => s.replace(/&(?:amp|lt|gt);/g, x => ({ '&amp;': '&', '&lt;': '<', '&gt;': '>' })[x]);
+const badUnicode = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const splitsPair = (s, n) => /[\uD800-\uDBFF]/.test(s.charAt(n - 1)) && /[\uDC00-\uDFFF]/.test(s.charAt(n));
+
 function validateItems(base, items) {
-    if (!Array.isArray(items) || items.length > 10000 || items.some(i => !i || i.status !== 'pending' || typeof i.author !== 'string' || !i.author || typeof i.reason !== 'string' || typeof i.createdAt !== 'string' || !Number.isFinite(Date.parse(i.createdAt)))) invalid();
-    validate(base, items);
+    if (typeof base !== 'string' || base.includes('\0')) invalid();
+    if (!Array.isArray(items) || items.length > 10000) invalid();
+    const sorted = [...items].sort((a, b) => (a?.start ?? -1) - (b?.start ?? -1) || (a?.end ?? -1) - (b?.end ?? -1));
+    const ids = new Set();
+    let prev = null;
+    for (const i of sorted) {
+        if (!i || typeof i.id !== 'string' || !i.id || ids.has(i.id) ||
+            i.status !== 'pending' ||
+            typeof i.author !== 'string' || !i.author ||
+            typeof i.reason !== 'string' ||
+            typeof i.createdAt !== 'string' || !Number.isFinite(Date.parse(i.createdAt)) ||
+            !Number.isSafeInteger(i.start) || !Number.isSafeInteger(i.end) ||
+            i.start < 0 || i.end < i.start || i.end > base.length ||
+            typeof i.before !== 'string' || typeof i.after !== 'string' ||
+            base.slice(i.start, i.end) !== i.before || i.before === i.after ||
+            i.after.includes('\0') || badUnicode.test(i.after) || reserved(i.after) ||
+            splitsPair(base, i.start) || splitsPair(base, i.end)) {
+            invalid();
+        }
+        if (prev && (i.start < prev.end || (i.start === prev.end && (i.start === i.end || prev.before === '')))) {
+            invalid();
+        }
+        ids.add(i.id);
+        prev = i;
+    }
 }
+
 function encode(base, items) {
     if (reserved(base)) invalid();
     validateItems(base, items);
     if (!items.length) return base;
     const rows = [], chunks = [];
     let pos = 0;
-    for (const [index, item] of Array.from(items.entries()).sort((a,b) => a[1].start - b[1].start)) {
-        const { start, end, before, after, ...meta } = item;
+    for (const [index, item] of Array.from(items.entries()).sort((a, b) => a[1].start - b[1].start || a[1].end - b[1].end)) {
+        const { start, end, curStart, curEnd, before, after, ...meta } = item;
         chunks.push(base.slice(pos, start));
         if (before) chunks.push(`<del data-mditor-rv="1:${index}">${escape(before)}</del>`);
         if (after) chunks.push(`<ins data-mditor-rv="1:${index}">${escape(after)}</ins>`);
@@ -33,6 +60,7 @@ function encode(base, items) {
     const info = JSON.stringify({ rows, checksum: hash(body, rows) });
     return body + trailer + Buffer.from(info).toString('base64') + '-->';
 }
+
 function decode(raw) {
     if (!reserved(raw)) return { base: raw, items: [] };
     const split = raw.lastIndexOf(trailer);
@@ -64,4 +92,5 @@ function decode(raw) {
     if (items.includes(undefined) || encode(base, items) !== raw) invalid();
     return { base, items };
 }
+
 module.exports = { encode, decode, reserved, validateItems };

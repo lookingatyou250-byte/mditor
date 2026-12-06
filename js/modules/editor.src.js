@@ -308,5 +308,6 @@ class MditorEditor {
     }
 }
 
-// 导出编辑器类
+// 导出编辑器类与原位修订画布引擎（共享同一份 CodeMirror 6 运行时，零体积重复）
+import './review-editor.src.js';
 window.MditorEditor = MditorEditor;

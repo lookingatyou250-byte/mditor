@@ -1,114 +1,232 @@
-/* Editorial-grade inline revision aesthetics (v4.3.0).
- *
- * Principles:
- * 1. Default reading canvas stays 100% pure — zero chrome, zero layout jump.
- * 2. Revisions read like fine editorial proof marks: low-saturation sage ink for
- *    additions and warm vermilion ink for deletions, harmonised across all 6 themes.
- * 3. Live typing stays native and crisp: green additions paint via CSS Custom
- *    Highlight API (no DOM splits), while deleted fragments float in an unobtrusive
- *    editorial chip above the caret with zero vertical reflow.
+/* Word-grade Track Changes + Typora Live-Preview editorial styles (v4.4.0).
+ * Harmonised across all 6 mditor themes: light, paper, sage, dark, midnight, pine.
  */
 
 :root {
-  --rv-add: #386B4E;
-  --rv-add-bg: rgba(56, 107, 78, 0.11);
-  --rv-add-line: rgba(56, 107, 78, 0.68);
-  --rv-remove: #A84A3E;
-  --rv-remove-bg: rgba(168, 74, 62, 0.095);
-  --rv-remove-line: rgba(168, 74, 62, 0.72);
-  --rv-ring: rgba(201, 100, 66, 0.24);
+  --rv-add: #336B4B;
+  --rv-add-bg: rgba(51, 107, 75, 0.11);
+  --rv-add-line: rgba(51, 107, 75, 0.72);
+  --rv-remove: #AC463A;
+  --rv-remove-bg: rgba(172, 70, 58, 0.10);
+  --rv-remove-line: rgba(172, 70, 58, 0.75);
+  --rv-ring: rgba(201, 100, 66, 0.26);
 }
 
 :is(:root, body)[data-theme="paper"] {
-  --rv-add: #2D6A4F;
-  --rv-add-bg: rgba(45, 106, 79, 0.09);
-  --rv-add-line: rgba(45, 106, 79, 0.65);
-  --rv-remove: #B44237;
-  --rv-remove-bg: rgba(180, 66, 55, 0.085);
-  --rv-remove-line: rgba(180, 66, 55, 0.7);
+  --rv-add: #2B684C;
+  --rv-add-bg: rgba(43, 104, 76, 0.095);
+  --rv-add-line: rgba(43, 104, 76, 0.68);
+  --rv-remove: #B64035;
+  --rv-remove-bg: rgba(182, 64, 53, 0.09);
+  --rv-remove-line: rgba(182, 64, 53, 0.72);
 }
 
 :is(:root, body)[data-theme="sage"] {
-  --rv-add: #265E40;
-  --rv-add-bg: rgba(38, 94, 64, 0.12);
-  --rv-add-line: rgba(38, 94, 64, 0.72);
-  --rv-remove: #A3453B;
-  --rv-remove-bg: rgba(163, 69, 59, 0.105);
-  --rv-remove-line: rgba(163, 69, 59, 0.72);
+  --rv-add: #225B3D;
+  --rv-add-bg: rgba(34, 91, 61, 0.125);
+  --rv-add-line: rgba(34, 91, 61, 0.74);
+  --rv-remove: #A54338;
+  --rv-remove-bg: rgba(165, 67, 56, 0.11);
+  --rv-remove-line: rgba(165, 67, 56, 0.74);
 }
 
 :is(:root, body):is([data-theme="dark"], [data-theme="pine"], [data-theme="midnight"]) {
-  --rv-add: #94C9A4;
-  --rv-add-bg: rgba(148, 201, 164, 0.14);
-  --rv-add-line: rgba(148, 201, 164, 0.74);
-  --rv-remove: #E1988E;
-  --rv-remove-bg: rgba(225, 152, 142, 0.14);
-  --rv-remove-line: rgba(225, 152, 142, 0.74);
-  --rv-ring: rgba(217, 119, 87, 0.30);
+  --rv-add: #93CBA4;
+  --rv-add-bg: rgba(147, 203, 164, 0.15);
+  --rv-add-line: rgba(147, 203, 164, 0.78);
+  --rv-remove: #E5988E;
+  --rv-remove-bg: rgba(229, 152, 142, 0.15);
+  --rv-remove-line: rgba(229, 152, 142, 0.78);
+  --rv-ring: rgba(217, 119, 87, 0.34);
 }
 
-/* Native zero-DOM-mutation live green ink while typing */
-::highlight(rv-live-ins) {
-  color: var(--rv-add);
-  background-color: var(--rv-add-bg);
-  text-decoration: underline;
-  text-decoration-color: var(--rv-add-line);
-}
-
-::highlight(rv-cross-sel) {
-  background-color: var(--color-primary-light);
-}
-
-/* Hidden utility */
 #review-toggle[hidden],
 #review-audit[hidden],
 .rv-surface[hidden],
 .rv-action[hidden],
-.rv-del-chip[hidden],
 .rv-hover-pill[hidden],
 .rv-save-badge[hidden] {
   display: none !important;
 }
 
-/* Direct native editable paragraphs — Typora-pure: zero borders, zero box shift */
-#content .rv-editable {
-  cursor: text;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  border-radius: 3px;
-  transition: box-shadow 140ms ease;
+/* ==========================================================================
+   Typora-grade Live-Preview Review Canvas (#review-canvas)
+   ========================================================================== */
+.review-canvas {
+  flex: 1;
+  overflow: hidden;
+  background-color: var(--bg-body);
 }
 
-#content .rv-editable:focus,
-#content .rv-editable.rv-active {
+.review-canvas .cm-editor {
+  height: 100%;
   outline: none;
-  caret-color: var(--color-accent);
-  box-shadow: -3px 0 0 -1px var(--color-accent);
-  padding-inline-start: 0.35em;
-  margin-inline-start: -0.35em;
 }
 
-#content .rv-editable[aria-invalid="true"] {
-  text-decoration: underline wavy var(--rv-remove);
-  text-underline-offset: 0.22em;
+.review-canvas .cm-scroller::-webkit-scrollbar {
+  width: 8px;
 }
 
-/* Inline revision marks (shown seamlessly when block is settled or in read/audit mode) */
-#content .rv-mark {
-  cursor: pointer;
+.review-canvas .cm-scroller::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.review-canvas .cm-scroller::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 4px;
+  transition: background 0.2s;
+}
+
+.review-canvas:hover .cm-scroller::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-tertiary) 45%, transparent);
+}
+
+@media (max-width: 768px) {
+  .review-canvas .cm-scroller {
+    padding: 24px 24px 80px !important;
+  }
+  .review-canvas .cm-content {
+    max-width: 100% !important;
+  }
+}
+
+/* Typora Live-Preview typography inside CodeMirror 6 */
+.review-canvas .cm-lp-h {
+  color: var(--text-primary);
+  font-weight: 600;
+  line-height: 1.35 !important;
+  letter-spacing: -0.01em;
+}
+
+.review-canvas .cm-lp-h1 {
+  font-size: 2.1em;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 0.25em !important;
+  margin-top: 0.3em;
+  margin-bottom: 0.35em;
+}
+
+.review-canvas .cm-lp-h2 {
+  font-size: 1.6em;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 0.2em !important;
+  margin-top: 0.55em;
+  margin-bottom: 0.3em;
+}
+
+.review-canvas .cm-lp-h3 { font-size: 1.35em; margin-top: 0.45em; }
+.review-canvas .cm-lp-h4 { font-size: 1.18em; margin-top: 0.35em; }
+.review-canvas .cm-lp-h5 { font-size: 1.06em; }
+.review-canvas .cm-lp-h6 { font-size: 1em; color: var(--text-secondary); }
+
+.review-canvas .cm-lp-bold {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.review-canvas .cm-lp-italic {
+  font-style: italic;
+}
+
+.review-canvas .cm-lp-strike {
+  text-decoration: line-through;
+  color: var(--text-secondary);
+}
+
+.review-canvas .cm-lp-code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--bg-elevated);
+  border-radius: 4px;
+  padding: 0.08em 0.34em;
+}
+
+.review-canvas .cm-lp-quote {
+  border-inline-start: 3px solid var(--color-accent);
+  padding-inline-start: 1em !important;
+  color: var(--text-secondary);
+}
+
+.review-canvas .cm-lp-syntax {
+  color: var(--text-tertiary);
+  font-weight: 400;
+  opacity: 0.62;
+}
+
+.review-canvas .cm-lp-bullet {
+  color: var(--color-accent);
+  font-weight: 700;
+  margin-inline-end: 0.1em;
+  user-select: none;
+}
+
+.review-canvas .cm-lp-list-mark {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.review-canvas .cm-lp-hr-line {
+  border-bottom: 1px solid var(--color-border);
+  line-height: 0.7 !important;
+}
+
+.review-canvas .cm-lp-hr-hidden {
+  color: transparent;
+  font-size: 1px;
+}
+
+/* ==========================================================================
+   Word-Grade Red Deletion & Green Insertion Ink (Live Canvas + Read-Only)
+   ========================================================================== */
+.review-canvas .cm-rv-del,
+#content del.rv-del,
+.rv-sample del {
+  color: var(--rv-remove);
+  background-color: var(--rv-remove-bg);
+  text-decoration: line-through;
+  text-decoration-color: var(--rv-remove-line);
+  text-decoration-thickness: 1.45px;
   border-radius: 3px;
-  transition: background-color 140ms ease, box-shadow 140ms ease;
+  padding: 0.03em 0.18em;
+  margin-inline-end: 0.06em;
+  cursor: pointer;
+  transition: box-shadow 130ms ease, background-color 130ms ease;
 }
 
-#content .rv-mark:hover {
+.review-canvas .cm-rv-del-multi {
+  white-space: pre-wrap;
+}
+
+.review-canvas .cm-rv-ins,
+#content ins.rv-added,
+.rv-sample ins {
+  color: var(--rv-add);
+  background-color: var(--rv-add-bg);
+  text-decoration: underline;
+  text-decoration-color: var(--rv-add-line);
+  text-decoration-thickness: 1.55px;
+  text-underline-offset: 0.22em;
+  border-radius: 3px;
+  padding: 0.03em 0.18em;
+  transition: box-shadow 130ms ease, background-color 130ms ease;
+}
+
+#content ins.rv-added {
+  cursor: pointer;
+}
+
+.review-canvas .cm-rv-del:hover,
+.review-canvas .cm-rv-ins:hover,
+#content del.rv-del:hover,
+#content ins.rv-added:hover {
   box-shadow: 0 0 0 2px var(--rv-ring);
 }
 
-#content .rv-mark.rv-mark-current {
-  box-shadow: 0 0 0 2px var(--color-accent);
+.review-canvas .cm-rv-current,
+#content .rv-mark-current {
+  box-shadow: 0 0 0 2px var(--color-accent) !important;
 }
 
-.rv-mark:focus-visible,
 .rv-action:focus-visible,
 .rv-micro-btn:focus-visible,
 .rv-card-close:focus-visible {
@@ -116,92 +234,9 @@
   outline-offset: 2px;
 }
 
-/* Red deleted text (both ghost pseudo-content in editing mode and real <del> in read/audit mode) */
-#content .rv-ghost {
-  user-select: none;
-  -webkit-user-select: none;
-  pointer-events: auto;
-  text-decoration: none;
-}
-
-#content .rv-ghost::before {
-  content: attr(data-before);
-  color: var(--rv-remove);
-  background-color: var(--rv-remove-bg);
-  text-decoration: line-through;
-  text-decoration-color: var(--rv-remove-line);
-  text-decoration-thickness: 1.4px;
-  border-radius: 3px;
-  padding: 0.04em 0.16em;
-  margin-inline-end: 0.08em;
-}
-
-#content .rv-mark del.rv-del,
-.rv-sample del {
-  color: var(--rv-remove);
-  background-color: var(--rv-remove-bg);
-  text-decoration: line-through;
-  text-decoration-color: var(--rv-remove-line);
-  text-decoration-thickness: 1.4px;
-  border-radius: 3px;
-  padding: 0.04em 0.16em;
-}
-
-/* Green underlined inserted text */
-#content .rv-mark ins,
-.rv-sample ins {
-  color: var(--rv-add);
-  background-color: var(--rv-add-bg);
-  text-decoration: underline;
-  text-decoration-color: var(--rv-add-line);
-  text-decoration-thickness: 1.5px;
-  text-underline-offset: 0.22em;
-  border-radius: 3px;
-  padding: 0.04em 0.16em;
-}
-
-/* Floating deletion chip while actively typing (zero layout shift!) */
-.rv-del-chip {
-  position: fixed;
-  z-index: 1080;
-  pointer-events: none;
-  user-select: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: min(360px, calc(100vw - 24px));
-  padding: 4px 10px 4px 8px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--bg-card) 94%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  box-shadow: var(--shadow-md);
-  font: 12px/1.45 var(--font-sans);
-  animation: rvFadeIn 130ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-.rv-del-chip-label {
-  flex: none;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  color: var(--rv-remove);
-  background: var(--rv-remove-bg);
-  padding: 1px 5px;
-  border-radius: 4px;
-}
-
-.rv-del-chip-text {
-  color: var(--rv-remove);
-  text-decoration: line-through;
-  text-decoration-color: var(--rv-remove-line);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Hover micro-pill (1-click accept / reject on any unfocused revision) */
+/* ==========================================================================
+   Hover Micro-Pill (1-Click Accept / Reject)
+   ========================================================================== */
 .rv-hover-pill {
   position: fixed;
   z-index: 1090;
@@ -233,35 +268,24 @@
   transition: background-color 120ms ease, transform 120ms ease;
 }
 
-.rv-micro-accept {
-  color: var(--rv-add);
-}
-.rv-micro-accept:enabled:hover {
-  background: var(--rv-add-bg);
-  transform: scale(1.06);
-}
+.rv-micro-accept { color: var(--rv-add); }
+.rv-micro-accept:enabled:hover { background: var(--rv-add-bg); transform: scale(1.08); }
 
-.rv-micro-reject {
-  color: var(--rv-remove);
-}
-.rv-micro-reject:enabled:hover {
-  background: var(--rv-remove-bg);
-  transform: scale(1.06);
-}
+.rv-micro-reject { color: var(--rv-remove); }
+.rv-micro-reject:enabled:hover { background: var(--rv-remove-bg); transform: scale(1.08); }
 
-.rv-micro-btn:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
+.rv-micro-btn:disabled { opacity: 0.4; cursor: default; }
 
-/* Floating editorial surfaces (summary panel & single-revision card) */
+/* ==========================================================================
+   Floating Editorial Surfaces (Summary Panel & Single-Revision Card)
+   ========================================================================== */
 .rv-surface {
   -webkit-app-region: no-drag;
   position: fixed;
   box-sizing: border-box;
   z-index: 1100;
   width: max-content;
-  max-width: min(332px, calc(100vw - 16px));
+  max-width: min(336px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow: auto;
   overscroll-behavior: contain;
@@ -278,7 +302,7 @@
 }
 
 .rv-panel {
-  width: 288px;
+  width: 296px;
 }
 
 .rv-header {
@@ -334,6 +358,7 @@
   padding-top: 9px;
 }
 
+.rv-row-mode .rv-action,
 .rv-row-step .rv-action-primary,
 .rv-row-bulk .rv-action,
 .rv-row-history .rv-action {
@@ -360,6 +385,12 @@
 .rv-action:enabled:hover {
   background: var(--bg-hover);
   border-color: color-mix(in srgb, var(--text-tertiary) 45%, var(--color-border));
+}
+
+.rv-action[aria-pressed="true"] {
+  background: var(--color-accent-soft);
+  border-color: color-mix(in srgb, var(--color-accent) 42%, transparent);
+  color: var(--color-accent);
 }
 
 .rv-icon-btn {
@@ -413,9 +444,9 @@
   overflow-wrap: anywhere;
 }
 
-/* Single-revision editorial card */
+/* Single-revision card */
 .rv-card {
-  width: 292px;
+  width: 296px;
   border-inline-start: 2.5px solid var(--color-accent);
 }
 
@@ -488,7 +519,6 @@
 
 @media print {
   .rv-surface,
-  .rv-del-chip,
   .rv-hover-pill,
   #review-toggle,
   #review-audit {

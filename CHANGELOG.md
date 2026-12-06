@@ -2,6 +2,14 @@
 
 All notable changes to **mditor** are documented in this file.
 
+## [4.4.0] - 2026-12-06
+
+### Major Upgrade — Word-Grade Track Changes + Typora Live Preview
+- **底层彻底换代（CodeMirror 6 Live-Preview 修订引擎）**：不再在静态 HTML 上打 `contenteditable` 补丁，改为共享内置 CodeMirror 6 引擎（仅增加 11KB），原生支持 **加粗、斜体、多级嵌套列表、引用块、代码块、HTML、跨段增删、换行分段** 等一切 AI 生成的 Markdown 文档，全文每一行都能直接编辑。
+- **Word 级原地实时修订爽感**：删字立即原地出现暖朱红删除线（零延迟、连续按住退格/向前删除/跨段拖选全丝滑），打字立即原地出现鼠尾草绿下划线；中文输入法组词期间绝不干涉 DOM，彻底根治首字母残留拼音问题。
+- **统一 `⌘Z / Ctrl+Z` 撤销与 `⇧⌘Z / Ctrl+Y` 重做**：将打字、删除、粘贴、单条接受、单条拒绝、全部接受、全部拒绝全部纳入同一条原生历史时间线，随时一键恢复任意一步。
+- **Typora 级所见即所得排版与审阅体验**：非光标所在行自动隐藏 `#`、`**`、`>` 等 Markdown 语法符号，无缝继承 6 套主题、字体、字号与版心宽度；提供悬浮 `✓ / ×` 微胶囊、右下角「逐条处理 / 全部接受 / 全部拒绝 / 预览定稿」面板及 `⌥⌘R` 快捷键，继续以单一便携 `.md` 文件持久化。
+
 ## [4.3.0] - 2026-12-06
 
 ### Fixed & Redesigned

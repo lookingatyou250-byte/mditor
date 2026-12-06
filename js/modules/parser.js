@@ -694,8 +694,8 @@ class MarkdownParser {
         }
 
         return DOMPurify.sanitize(html, {
-            ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'span', 'div', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'a', 'img', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'strong', 'em', 'del', 'br', 'hr', 'input', 'figure', 'figcaption', 'mark', 'button', 'details', 'summary', 'sup', 'sub', 'section', 'kbd'],
-            ALLOWED_ATTR: ['href', 'title', 'class', 'id', 'src', 'alt', 'loading', 'type', 'checked', 'disabled', 'target', 'rel', 'style', 'data-lang', 'data-math', 'data-math-uri', 'data-mermaid', 'data-callout', 'data-task-index', 'hidden', 'start', 'aria-label', 'open'],
+            ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'span', 'div', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'a', 'img', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'strong', 'em', 'del', 'ins', 'br', 'hr', 'input', 'figure', 'figcaption', 'mark', 'button', 'details', 'summary', 'sup', 'sub', 'section', 'kbd'],
+            ALLOWED_ATTR: ['href', 'title', 'class', 'id', 'src', 'alt', 'loading', 'type', 'checked', 'disabled', 'target', 'rel', 'style', 'data-lang', 'data-math', 'data-math-uri', 'data-mermaid', 'data-callout', 'data-task-index', 'data-rv-id', 'hidden', 'start', 'aria-label', 'open'],
             ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file|data):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
             FORBID_TAGS: ['script', 'style', 'iframe', 'form', 'object', 'embed'],
             FORBID_ATTR: ['onerror', 'onclick', 'onload', 'onmouseover', 'onfocus', 'onblur'],
