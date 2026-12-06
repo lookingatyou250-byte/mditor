@@ -5,9 +5,14 @@
  * industrial-strength IME, multi-line selection, continuous deletion, and unified
  * Cmd+Z / Cmd+Shift+Z history (covering both text edits AND accept/reject decisions).
  */
-import { EditorState, StateEffect, StateField, RangeSetBuilder, Transaction } from '@codemirror/state';
+import { EditorState, StateEffect, StateField, RangeSetBuilder, Transaction, Prec } from '@codemirror/state';
 import { EditorView, Decoration, WidgetType, ViewPlugin, keymap, drawSelection } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, undo, redo, undoDepth, redoDepth, invertedEffects, isolateHistory } from '@codemirror/commands';
+import {
+    defaultKeymap, history, historyKeymap, undo, redo, undoDepth, redoDepth,
+    invertedEffects, isolateHistory,
+    deleteCharBackward, deleteCharForward, deleteGroupBackward, deleteGroupForward,
+    deleteLineBoundaryBackward, deleteToLineStart, cursorCharLeft, cursorCharRight
+} from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxTree } from '@codemirror/language';
 
@@ -15,6 +20,7 @@ import { syntaxTree } from '@codemirror/language';
 const setBaseDocEffect = StateEffect.define();     // { prevBase, nextBase }
 const setPreviewCleanEffect = StateEffect.define(); // boolean
 const setActiveMarkEffect = StateEffect.define();   // string | null
+const setDelSideEffect = StateEffect.define();      // { pos: number, side: -1 | 1, protectedDel?: boolean } | null
 const refreshPreviewEffect = StateEffect.define();  // null
 const resetStateEffect = StateEffect.define();      // { baseDoc } (non-undoable document reload)
 
@@ -51,6 +57,42 @@ const activeMarkField = StateField.define({
     }
 });
 
+// Tracks which visual side of a <del> widget at `pos` the caret currently sits on:
+//   side =  1 -> caret is visually to the LEFT  of <del>:  "一种|[数据处理]装置"
+//   side = -1 -> caret is visually to the RIGHT of <del>:  "一种[数据处理]|装置"
+//   protectedDel = true -> user explicitly clicked/dragged directly on <del> alone,
+//                          so neither Backspace nor Delete may eat adjacent undeleted text.
+const delSideField = StateField.define({
+    create: () => null,
+    update(value, tr) {
+        let explicit = false;
+        for (const e of tr.effects) {
+            if (e.is(setDelSideEffect)) {
+                value = e.value ? { pos: e.value.pos, side: e.value.side === 1 ? 1 : -1, protectedDel: Boolean(e.value.protectedDel) } : null;
+                explicit = true;
+            } else if (e.is(resetStateEffect) || e.is(setBaseDocEffect)) {
+                value = null;
+                explicit = true;
+            }
+        }
+        if (explicit) return value;
+        if (tr.isUserEvent('undo') || tr.isUserEvent('redo')) return null;
+        if (tr.docChanged) {
+            // Never flip a <del> widget across an active IME composition text node!
+            if (tr.isUserEvent('input.type.compose') && value) {
+                return { pos: tr.changes.mapPos(value.pos, value.side), side: value.side, protectedDel: false };
+            }
+            // Non-composing typing/pasting clears explicit override so default side=-1 keeps <del> before new <ins>.
+            return null;
+        }
+        if (tr.selection && value) {
+            const sel = tr.selection.main;
+            if (!sel.empty || sel.head !== value.pos) return null;
+        }
+        return value;
+    }
+});
+
 // Wire baseDoc changes into CodeMirror's native undo/redo history so Cmd+Z seamlessly
 // reverses Accept / Reject / Accept All / Reject All right alongside typing & deleting!
 const reviewHistoryInverter = invertedEffects.of(tr => {
@@ -67,15 +109,17 @@ const reviewHistoryInverter = invertedEffects.of(tr => {
 });
 
 class DeletedTextWidget extends WidgetType {
-    constructor(item, isCurrent) {
+    constructor(item, isCurrent, side) {
         super();
         this.id = item.id;
         this.text = item.before;
         this.isCurrent = isCurrent;
+        this.side = side;
     }
 
     eq(other) {
-        return other.id === this.id && other.text === this.text && other.isCurrent === this.isCurrent;
+        return other.id === this.id && other.text === this.text &&
+            other.isCurrent === this.isCurrent && other.side === this.side;
     }
 
     toDOM() {
@@ -260,20 +304,20 @@ function buildLivePreviewDecos(view, items) {
     return builder.finish();
 }
 
-function buildReviewDecos(state, items, previewClean, activeId) {
+function buildReviewDecos(state, items, previewClean, activeId, delSide) {
     if (previewClean || !items.length) return Decoration.none;
     const decos = [];
     for (const it of items) {
         const isCurrent = Boolean(activeId && it.id === activeId);
         if (it.before) {
             const pos = Math.max(0, Math.min(state.doc.length, it.curStart));
+            const widgetSide = (delSide && delSide.pos === pos && delSide.side === 1) ? 1 : -1;
             decos.push({
                 from: pos,
                 to: pos,
-                side: -1,
                 deco: Decoration.widget({
-                    widget: new DeletedTextWidget(it, isCurrent),
-                    side: -1
+                    widget: new DeletedTextWidget(it, isCurrent, widgetSide),
+                    side: widgetSide
                 })
             });
         }
@@ -284,7 +328,6 @@ function buildReviewDecos(state, items, previewClean, activeId) {
                 decos.push({
                     from,
                     to,
-                    side: 0,
                     deco: Decoration.mark({
                         class: 'cm-rv-ins' + (isCurrent ? ' cm-rv-current' : ''),
                         attributes: { 'data-rv-id': it.id }
@@ -293,7 +336,7 @@ function buildReviewDecos(state, items, previewClean, activeId) {
             }
         }
     }
-    decos.sort((a, b) => a.from - b.from || a.side - b.side || a.to - b.to);
+    decos.sort((a, b) => a.from - b.from || (a.deco.startSide - b.deco.startSide) || (a.to - b.to));
     const builder = new RangeSetBuilder();
     for (const d of decos) {
         builder.add(d.from, d.to, d.deco);
@@ -413,6 +456,7 @@ class MditorReviewEditor {
         this.onMarkClick = callbacks.onMarkClick || null;
         this.onMarkHover = callbacks.onMarkHover || null;
         this.onMarkLeave = callbacks.onMarkLeave || null;
+        this.onProtectedDelete = callbacks.onProtectedDelete || null;
         this.useCRLF = baseDoc.includes('\r\n');
 
         const baseLF = toLF(baseDoc);
@@ -424,27 +468,205 @@ class MditorReviewEditor {
             ? diffApi.hydrateCurrentOffsets(baseLF, internalInitial)
             : diffApi.compute(baseLF, currentLF, []);
 
+        const findDelAt = pos => self.items.find(it => it.before && it.curStart === pos) || null;
+        const getDelSide = (state, pos) => {
+            const ds = state.field(delSideField);
+            return (ds && ds.pos === pos) ? ds.side : -1;
+        };
+        const isProtectedDel = (state, pos) => {
+            const ds = state.field(delSideField);
+            return Boolean(ds && ds.pos === pos && ds.protectedDel);
+        };
+        const isInsideInsertion = (items, from, to) =>
+            items.some(it => it.after && from >= it.curStart && to <= it.curEnd);
+
+        const pulseDelElement = id => {
+            if (!self.view || !id) return;
+            const el = self.view.dom.querySelector(`.cm-rv-del[data-rv-id="${CSS.escape(id)}"]`);
+            if (!el) return;
+            el.classList.remove('cm-rv-del-pulse');
+            void el.offsetWidth;
+            el.classList.add('cm-rv-del-pulse');
+        };
+
+        // Word-grade Track Changes keyboard rules:
+        // 1. Backspace when visually right after <del> ("一种[数据处理]|装置") NEVER deletes
+        //    the undeleted character ("种") before <del>; it steps the caret to the left side
+        //    ("一种|[数据处理]装置"). Continuous Backspace on undeleted text keeps the caret
+        //    on the left side of <del>, so holding Backspace works seamlessly without pauses.
+        // 2. Delete when visually right before <del> ("一种|[数据处理]装置") NEVER deletes
+        //    the undeleted character ("装") after <del>; it steps the caret to the right side.
+        // 3. Clicking or dragging solely on a red <del> marks it protected so neither Backspace
+        //    nor Delete accidentally eats neighboring undeleted characters.
+        const handleBackwardDelete = baseCmd => view => {
+            if (view.composing || view.state.field(previewCleanField)) return false;
+            const sel = view.state.selection.main;
+            if (sel.empty) {
+                const pos = sel.head;
+                const del = findDelAt(pos);
+                if (del) {
+                    const side = getDelSide(view.state, pos);
+                    const isProt = isProtectedDel(view.state, pos);
+                    if (isProt || side === -1) {
+                        view.dispatch({ effects: setDelSideEffect.of({ pos, side: 1, protectedDel: false }) });
+                        if (isProt) {
+                            pulseDelElement(del.id);
+                            self.onProtectedDelete?.(del);
+                        }
+                        return true;
+                    }
+                }
+                const prevItems = self.items;
+                const prevPos = pos;
+                const ok = baseCmd(view);
+                if (!ok) return false;
+                const newPos = view.state.selection.main.head;
+                const deletedInserted = newPos < prevPos && isInsideInsertion(prevItems, newPos, prevPos);
+                if (findDelAt(newPos)) {
+                    // Stay right of <del> after clearing inserted text; stay left of <del> after deleting original text
+                    view.dispatch({ effects: setDelSideEffect.of({ pos: newPos, side: deletedInserted ? -1 : 1, protectedDel: false }) });
+                }
+                return true;
+            }
+            const prevItems = self.items;
+            const { from, to } = sel;
+            const ok = baseCmd(view);
+            if (!ok) return false;
+            const newPos = view.state.selection.main.head;
+            if (findDelAt(newPos)) {
+                const deletedInserted = isInsideInsertion(prevItems, from, to);
+                view.dispatch({ effects: setDelSideEffect.of({ pos: newPos, side: deletedInserted ? -1 : 1, protectedDel: false }) });
+            }
+            return true;
+        };
+
+        const handleForwardDelete = baseCmd => view => {
+            if (view.composing || view.state.field(previewCleanField)) return false;
+            const sel = view.state.selection.main;
+            if (sel.empty) {
+                const pos = sel.head;
+                const del = findDelAt(pos);
+                if (del) {
+                    const side = getDelSide(view.state, pos);
+                    const isProt = isProtectedDel(view.state, pos);
+                    if (isProt || side === 1) {
+                        view.dispatch({ effects: setDelSideEffect.of({ pos, side: -1, protectedDel: false }) });
+                        if (isProt) {
+                            pulseDelElement(del.id);
+                            self.onProtectedDelete?.(del);
+                        }
+                        return true;
+                    }
+                }
+                const ok = baseCmd(view);
+                if (!ok) return false;
+                const newPos = view.state.selection.main.head;
+                if (findDelAt(newPos)) {
+                    view.dispatch({ effects: setDelSideEffect.of({ pos: newPos, side: -1, protectedDel: false }) });
+                }
+                return true;
+            }
+            const prevItems = self.items;
+            const { from, to } = sel;
+            const ok = baseCmd(view);
+            if (!ok) return false;
+            const newPos = view.state.selection.main.head;
+            if (findDelAt(newPos)) {
+                const deletedInserted = isInsideInsertion(prevItems, from, to);
+                view.dispatch({ effects: setDelSideEffect.of({ pos: newPos, side: deletedInserted ? -1 : 1, protectedDel: false }) });
+            }
+            return true;
+        };
+
+        const handleArrowLeft = view => {
+            if (view.composing || view.state.field(previewCleanField)) return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) {
+                const target = sel.from;
+                const ok = cursorCharLeft(view);
+                if (ok && findDelAt(target)) {
+                    view.dispatch({ effects: setDelSideEffect.of({ pos: target, side: 1, protectedDel: false }) });
+                }
+                return ok;
+            }
+            const pos = sel.head;
+            if (findDelAt(pos) && getDelSide(view.state, pos) === -1) {
+                view.dispatch({ effects: setDelSideEffect.of({ pos, side: 1, protectedDel: false }) });
+                return true;
+            }
+            const ok = cursorCharLeft(view);
+            if (!ok) return false;
+            const newPos = view.state.selection.main.head;
+            if (newPos !== pos && findDelAt(newPos)) {
+                view.dispatch({ effects: setDelSideEffect.of({ pos: newPos, side: -1, protectedDel: false }) });
+            }
+            return true;
+        };
+
+        const handleArrowRight = view => {
+            if (view.composing || view.state.field(previewCleanField)) return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) {
+                const target = sel.to;
+                const ok = cursorCharRight(view);
+                if (ok && findDelAt(target)) {
+                    view.dispatch({ effects: setDelSideEffect.of({ pos: target, side: -1, protectedDel: false }) });
+                }
+                return ok;
+            }
+            const pos = sel.head;
+            if (findDelAt(pos) && getDelSide(view.state, pos) === 1) {
+                view.dispatch({ effects: setDelSideEffect.of({ pos, side: -1, protectedDel: false }) });
+                return true;
+            }
+            const ok = cursorCharRight(view);
+            if (!ok) return false;
+            const newPos = view.state.selection.main.head;
+            if (newPos !== pos && findDelAt(newPos)) {
+                view.dispatch({ effects: setDelSideEffect.of({ pos: newPos, side: 1, protectedDel: false }) });
+            }
+            return true;
+        };
+
+        const reviewTrackKeymap = Prec.high(keymap.of([
+            { key: 'Backspace', run: handleBackwardDelete(deleteCharBackward) },
+            { key: 'Shift-Backspace', run: handleBackwardDelete(deleteCharBackward) },
+            { key: 'Alt-Backspace', mac: 'Alt-Backspace', run: handleBackwardDelete(deleteGroupBackward) },
+            { key: 'Ctrl-Backspace', win: 'Ctrl-Backspace', linux: 'Ctrl-Backspace', run: handleBackwardDelete(deleteGroupBackward) },
+            { key: 'Mod-Backspace', mac: 'Cmd-Backspace', run: handleBackwardDelete(deleteLineBoundaryBackward || deleteToLineStart) },
+            { mac: 'Ctrl-h', run: handleBackwardDelete(deleteCharBackward) },
+            { key: 'Delete', run: handleForwardDelete(deleteCharForward) },
+            { key: 'Alt-Delete', run: handleForwardDelete(deleteGroupForward) },
+            { key: 'Ctrl-Delete', run: handleForwardDelete(deleteGroupForward) },
+            { mac: 'Ctrl-d', run: handleForwardDelete(deleteCharForward) },
+            { key: 'ArrowLeft', run: handleArrowLeft },
+            { key: 'ArrowRight', run: handleArrowRight }
+        ]));
+
         const livePlugin = ViewPlugin.fromClass(class {
             constructor(view) {
                 this.reviewDecos = buildReviewDecos(
                     view.state,
                     self.items,
                     view.state.field(previewCleanField),
-                    view.state.field(activeMarkField)
+                    view.state.field(activeMarkField),
+                    view.state.field(delSideField)
                 );
             }
 
             update(update) {
-                const composing = update.view.composing;
+                const composing = update.view.composing ||
+                    update.transactions.some(tr => tr.isUserEvent('input.type.compose'));
                 const baseChanged = update.transactions.some(tr =>
                     tr.effects.some(e => e.is(setBaseDocEffect) || e.is(resetStateEffect))
                 );
                 const metaChanged = update.transactions.some(tr =>
-                    tr.effects.some(e => e.is(setPreviewCleanEffect) || e.is(setActiveMarkEffect))
+                    tr.effects.some(e => e.is(setPreviewCleanEffect) || e.is(setActiveMarkEffect) || e.is(setDelSideEffect))
                 );
+                const delSideChanged = update.startState.field(delSideField) !== update.state.field(delSideField);
 
                 // CRITICAL FOR ZERO IME GLITCHES:
-                // Never create/destroy widgets or syntax replacements while macOS/Windows IMK is composing!
+                // Never create/destroy/move widgets or syntax replacements while macOS/Windows IMK is composing!
                 if (composing && !baseChanged && !metaChanged) {
                     if (update.docChanged) {
                         this.reviewDecos = this.reviewDecos.map(update.changes);
@@ -459,12 +681,13 @@ class MditorReviewEditor {
                     self.items = diffApi.compute(nextBase, nextCur, self.items);
                 }
 
-                if (docChanged || baseChanged || metaChanged) {
+                if (docChanged || baseChanged || metaChanged || delSideChanged) {
                     this.reviewDecos = buildReviewDecos(
                         update.state,
                         self.items,
                         update.state.field(previewCleanField),
-                        update.state.field(activeMarkField)
+                        update.state.field(activeMarkField),
+                        update.state.field(delSideField)
                     );
                 }
 
@@ -519,7 +742,12 @@ class MditorReviewEditor {
                     const nextBase = view.state.field(baseDocField);
                     const nextCur = view.state.doc.toString();
                     self.items = diffApi.compute(nextBase, nextCur, self.items);
-                    view.dispatch({ effects: setActiveMarkEffect.of(view.state.field(activeMarkField)) });
+                    view.dispatch({
+                        effects: [
+                            setActiveMarkEffect.of(view.state.field(activeMarkField)),
+                            setDelSideEffect.of(null)
+                        ]
+                    });
                     const ext = self._toExternalItems(nextBase, nextCur, self.items);
                     self.onStateChange?.({
                         base: ext.base,
@@ -538,18 +766,47 @@ class MditorReviewEditor {
         // and only open the accept/reject card on a genuine click (< 5px pointer travel, empty selection).
         this.isPointerDragging = false;
         this._downXY = null;
+        this._downOnDel = null;
         this._boundDown = event => {
             if (event.button === 0) {
                 this.isPointerDragging = true;
                 this._downXY = [event.clientX, event.clientY];
+                this._downOnDel = event.target?.closest?.('.cm-rv-del') || null;
                 self.onMarkLeave?.(null, null, null);
             }
         };
-        this._boundUp = () => {
+        this._boundUp = event => {
             if (!this.isPointerDragging) return;
             this.isPointerDragging = false;
+            const downXY = this._downXY;
+            const downOnDel = this._downOnDel;
+            this._downOnDel = null;
+
             if (self.view && !self.view.composing && self.view.state.selection.main.empty) {
-                self.view.dispatch({ effects: refreshPreviewEffect.of(null) });
+                const effects = [refreshPreviewEffect.of(null)];
+                const pos = self.view.state.selection.main.head;
+                const del = !self.view.state.field(previewCleanField) ? findDelAt(pos) : null;
+                if (del && event && typeof event.clientX === 'number') {
+                    const delEl = self.view.dom.querySelector(`.cm-rv-del[data-rv-id="${CSS.escape(del.id)}"]`);
+                    const upOnDel = event.target?.closest?.('.cm-rv-del') || null;
+                    const rect = delEl?.getBoundingClientRect();
+                    const downX = downXY ? downXY[0] : event.clientX;
+                    const upX = event.clientX;
+                    const dragCrossedDelOnly = Boolean(
+                        rect && Math.abs(upX - downX) > 5 &&
+                        Math.min(downX, upX) <= rect.right + 4 &&
+                        Math.max(downX, upX) >= rect.left - 4
+                    );
+                    if (downOnDel || upOnDel || dragCrossedDelOnly) {
+                        // Clicked directly on <del> or dragged solely across <del> -> protect both sides!
+                        effects.push(setDelSideEffect.of({ pos, side: -1, protectedDel: true }));
+                    } else if (rect && upX < rect.left) {
+                        effects.push(setDelSideEffect.of({ pos, side: 1, protectedDel: false }));
+                    } else if (rect && upX >= rect.right) {
+                        effects.push(setDelSideEffect.of({ pos, side: -1, protectedDel: false }));
+                    }
+                }
+                self.view.dispatch({ effects });
             }
         };
         this._boundClick = event => {
@@ -594,8 +851,10 @@ class MditorReviewEditor {
                 baseDocField.init(() => baseLF),
                 previewCleanField,
                 activeMarkField,
+                delSideField,
                 history({ minDepth: 200, newGroupDelay: 350 }),
                 reviewHistoryInverter,
+                reviewTrackKeymap,
                 keymap.of([...historyKeymap, ...defaultKeymap]),
                 markdown({ base: markdownLanguage }),
                 drawSelection(),
@@ -771,6 +1030,8 @@ class MditorReviewEditor {
         }
         this.isPointerDragging = false;
         this._downXY = null;
+        this._downOnDel = null;
+        this.onProtectedDelete = null;
         this._boundDown = this._boundUp = this._boundClick = this._boundOver = this._boundOut = null;
         if (this.view) {
             this.view.destroy();

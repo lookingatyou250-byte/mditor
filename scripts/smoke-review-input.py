@@ -171,6 +171,114 @@ with tempfile.TemporaryDirectory(prefix='mditor-v440-input-') as tmp, sync_playw
         assert '处理' in drag_text, f'Mouse drag from <del> failed: {drag_text!r}'
         print('PASS mouse drag selection across red <del> and bold succeeded cleanly')
 
+        # 9. Word-exact already-deleted protection & dual-side caret tests!
+        clean_src = '# 测试\n\n一种数据处理装置。\n'
+        p.evaluate('(s) => { window.app.review.editor.reset(s, s, []); window.app.review.source = s; window.app.review.savedBase = s; }', clean_src)
+        p.wait_for_timeout(120)
+
+        def caret_vs_del():
+            return p.evaluate("""() => {
+                const v = window.app.review.editor.view;
+                const d = document.querySelector('#review-canvas .cm-rv-del')?.getBoundingClientRect();
+                const c = document.querySelector('#review-canvas .cm-cursor-primary')?.getBoundingClientRect();
+                return {
+                    doc: v.state.doc.toString(),
+                    head: v.state.selection.main.head,
+                    delLeft: d ? Math.round(d.left) : null,
+                    delRight: d ? Math.round(d.right) : null,
+                    caretLeft: c ? Math.round(c.left) : null
+                };
+            }""")
+
+        # 9a. Continuous Backspace x4 on "数据处理" -> caret MUST sit to the LEFT of red <del> (just like Word!)
+        set_cursor('装置。', 0)
+        for _ in range(4):
+            p.keyboard.press('Backspace')
+            p.wait_for_timeout(20)
+        st = caret_vs_del()
+        assert st['doc'] == '# 测试\n\n一种装置。\n', f'9a doc mismatch: {st}'
+        assert st['caretLeft'] <= st['delLeft'] + 3, f'9a caret should be LEFT of <del>, got {st}'
+
+        # 9b. Forward Delete while caret is LEFT of <del> ("一种|[数据处理]装置") MUST NOT delete "装"!
+        p.keyboard.press('Delete')
+        p.wait_for_timeout(40)
+        st2 = caret_vs_del()
+        assert st2['doc'] == '# 测试\n\n一种装置。\n', f'9b Delete ate undeleted char after <del>!: {st2}'
+        assert st2['caretLeft'] >= st2['delRight'] - 3, f'9b Delete should step caret to RIGHT of <del>, got {st2}'
+
+        # 9c. Backspace while caret is RIGHT of <del> ("一种[数据处理]|装置") MUST NOT delete "种"!
+        p.keyboard.press('Backspace')
+        p.wait_for_timeout(40)
+        st3 = caret_vs_del()
+        assert st3['doc'] == '# 测试\n\n一种装置。\n', f'9c Backspace ate undeleted char before <del>!: {st3}'
+        assert st3['caretLeft'] <= st3['delLeft'] + 3, f'9c Backspace should step caret to LEFT of <del>, got {st3}'
+
+        # 9d. Wait past history newGroupDelay (350ms) so this Backspace is its own undo group,
+        #     then press Backspace AGAIN now that caret is truly LEFT of <del> -> DOES delete "种"!
+        p.wait_for_timeout(420)
+        p.keyboard.press('Backspace')
+        p.wait_for_timeout(40)
+        st4 = caret_vs_del()
+        assert st4['doc'] == '# 测试\n\n一装置。\n', f'9d Second Backspace should delete 种, got {st4}'
+        assert st4['caretLeft'] <= st4['delLeft'] + 3, f'9d caret stays LEFT of growing <del>, got {st4}'
+
+        # Undo back to "一种装置。"
+        p.keyboard.press(f'{mod}+z')
+        p.wait_for_timeout(60)
+        assert p.evaluate('() => window.app.review.editor.view.state.doc.toString()') == '# 测试\n\n一种装置。\n'
+
+        # 9e. Dragging ONLY across red <del> and pressing Backspace OR Delete MUST NOT eat "种" or "装"!
+        box = p.locator('#review-canvas .cm-rv-del').first.bounding_box()
+        p.mouse.move(box['x'] - 2, box['y'] + box['height'] / 2)
+        p.mouse.down()
+        p.mouse.move(box['x'] + box['width'] + 2, box['y'] + box['height'] / 2, steps=8)
+        p.mouse.up()
+        p.wait_for_timeout(40)
+        p.keyboard.press('Backspace')
+        p.wait_for_timeout(40)
+        assert p.evaluate('() => window.app.review.editor.view.state.doc.toString()') == '# 测试\n\n一种装置。\n', '9e Drag-on-<del> + Backspace ate undeleted text!'
+
+        # 9f. Clicking directly ON red <del> and pressing Backspace OR Delete MUST NOT eat "种" or "装"!
+        box = p.locator('#review-canvas .cm-rv-del').first.bounding_box()
+        p.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        p.wait_for_timeout(40)
+        p.keyboard.press('Backspace')
+        p.wait_for_timeout(40)
+        assert p.evaluate('() => window.app.review.editor.view.state.doc.toString()') == '# 测试\n\n一种装置。\n', '9f Click-on-<del> + Backspace ate undeleted text!'
+        p.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        p.wait_for_timeout(40)
+        p.keyboard.press('Delete')
+        p.wait_for_timeout(40)
+        assert p.evaluate('() => window.app.review.editor.view.state.doc.toString()') == '# 测试\n\n一种装置。\n', '9f Click-on-<del> + Delete ate undeleted text!'
+
+        # 9g. Backspacing a green replacement down to empty ("一种[数据处理][新]|装置") + 1 extra Backspace MUST NOT eat "种"!
+        p.keyboard.insert_text('新')
+        p.wait_for_timeout(40)
+        assert p.evaluate('() => window.app.review.editor.view.state.doc.toString()') == '# 测试\n\n一种新装置。\n'
+        p.keyboard.press('Backspace')  # deletes "新" -> leaves "一种[数据处理]|装置"
+        p.wait_for_timeout(40)
+        p.keyboard.press('Backspace')  # reflex extra Backspace -> MUST NOT eat "种"!
+        p.wait_for_timeout(40)
+        assert p.evaluate('() => window.app.review.editor.view.state.doc.toString()') == '# 测试\n\n一种装置。\n', '9g Extra Backspace after deleting replacement ate undeleted text!'
+
+        # 9h. ArrowRight / ArrowLeft step visually across <del> (left <-> right) and never stall!
+        st_l = caret_vs_del()
+        assert st_l['caretLeft'] <= st_l['delLeft'] + 3
+        p.keyboard.press('ArrowRight')  # crosses <del> to right side
+        p.wait_for_timeout(40)
+        st_r = caret_vs_del()
+        assert st_r['caretLeft'] >= st_r['delRight'] - 3 and st_r['head'] == st_l['head']
+        p.keyboard.press('ArrowRight')  # moves past "装"
+        p.wait_for_timeout(40)
+        assert caret_vs_del()['head'] == st_l['head'] + 1
+        p.keyboard.press('ArrowLeft')   # lands on right side of <del>
+        p.wait_for_timeout(40)
+        assert caret_vs_del()['caretLeft'] >= st_r['delRight'] - 3
+        p.keyboard.press('ArrowLeft')   # crosses <del> to left side
+        p.wait_for_timeout(40)
+        assert caret_vs_del()['caretLeft'] <= st_l['delLeft'] + 3
+        print('PASS Word-exact <del> dual-side caret & already-deleted Backspace/Delete protection (9a-9h)!')
+
         browser.close()
     finally:
         if proc.poll() is None:

@@ -214,6 +214,15 @@
   -webkit-user-select: none;
 }
 
+.review-canvas .cm-rv-del-pulse {
+  animation: rvDelPulse 280ms ease;
+}
+
+@keyframes rvDelPulse {
+  0%, 100% { box-shadow: none; }
+  45% { box-shadow: 0 0 0 2.5px var(--rv-remove-line); }
+}
+
 .review-canvas .cm-rv-del-multi {
   white-space: pre-wrap;
 }

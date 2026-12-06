@@ -447,6 +447,9 @@
                     if (next && this.hoverPill.contains(next)) return;
                     if (!_id) this._hideHoverPill();
                     else this._scheduleHideHoverPill();
+                },
+                onProtectedDelete: () => {
+                    this._notify('该处已标记删除（点 ✓ 彻底移除，点 × 恢复原文）');
                 }
             });
             this.editor.setPreviewClean(this.previewClean);
