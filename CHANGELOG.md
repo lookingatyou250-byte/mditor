@@ -2,6 +2,10 @@
 
 All notable changes to **mditor** are documented in this file.
 
+## [4.0.12] - 2026-12-06
+
+- 文件菜单新增 Markdown 修订模式。独立编辑草稿，按行审阅增删，逐项或全部接受、拒绝后应用，也可另存为新文件。原稿在外部变更时不覆盖。
+
 ## [4.0.11] - 2026-11-28
 
 ### Fixed

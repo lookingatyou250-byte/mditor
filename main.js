@@ -542,6 +542,32 @@ ipcMain.handle('export-pdf', async (event, defaultName) => {
     }
 });
 
+// 修订仅能更新当前窗口已打开的 Markdown；落盘前复核原稿。
+ipcMain.handle('apply-md-review', async (event, { filePath, base, content, saveAs }) => {
+    const state = windowStates.get(event.sender.id);
+    if (!state?.filePath || state.filePath !== filePath || !/\.(md|markdown|mdown|mkd|mdx)$/i.test(filePath) ||
+        typeof base !== 'string' || typeof content !== 'string') return { error: '当前文档已切换' };
+    try {
+        if (saveAs) {
+            const win = BrowserWindow.fromWebContents(event.sender);
+            const ext = path.extname(filePath);
+            const pick = await dialog.showSaveDialog(win, { defaultPath: filePath.slice(0, -ext.length) + '-修订' + ext });
+            if (pick.canceled || !pick.filePath) return { canceled: true };
+            if (state.filePath !== filePath) return { error: '当前文档已切换' };
+            // 副本必须是新文件；也避免通过别名或符号链接覆盖冲突的原稿。
+            fs.writeFileSync(pick.filePath, content, { encoding: 'utf8', flag: 'wx' });
+            state.filePath = pick.filePath; watchWindowFile(win, pick.filePath); app.addRecentDocument(pick.filePath);
+            return { success: true, filePath: pick.filePath };
+        }
+        if (fs.readFileSync(filePath, 'utf8') !== base) return { error: '原稿已在磁盘上变更，请另存修订稿' };
+        if (content !== base) {
+            fs.writeFileSync(filePath, content, 'utf8');
+            state.lastSelfWriteTime = Date.now();
+        }
+        return { success: true };
+    } catch (e) { return { error: e.message }; }
+});
+
 // 保存文件
 ipcMain.handle('save-file', async (event, { content, forceDialog }) => {
     const win = BrowserWindow.fromWebContents(event.sender);

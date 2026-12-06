@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 保存文件
     saveFile: (content, forceDialog) => ipcRenderer.invoke('save-file', { content, forceDialog }),
 
+    applyMdReview: (filePath, base, content, saveAs = false) => ipcRenderer.invoke('apply-md-review', { filePath, base, content, saveAs }),
+
     // 读取文件
     readFile: (filePath) => ipcRenderer.invoke('read-file', filePath),
 

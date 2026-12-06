@@ -446,6 +446,7 @@ class App {
      * 处理 macOS 原生菜单栏触发的动作
      */
     _handleMenuAction(action) {
+        if (this._reviewDialog) return;
         switch (action) {
             case 'new-file':
                 this._newFile();
@@ -686,6 +687,8 @@ class App {
         const dropdown = this.elements.fileDropdown;
         if (!dropdown) return;
 
+        const reviewAction = dropdown.querySelector('[data-action="review"]');
+        if (reviewAction) reviewAction.style.display = /\.(md|markdown|mdown|mkd|mdx)$/i.test(this.currentFilePath || '') ? 'flex' : 'none';
         // 更新菜单项状态
         const showInFolderItem = dropdown.querySelector('[data-action="show-in-folder"]');
         if (showInFolderItem) {
@@ -707,8 +710,72 @@ class App {
     /**
      * 处理文件下拉菜单动作
      */
+    async _startReview() {
+        const filePath = this.currentFilePath;
+        if (!/\.(md|markdown|mdown|mkd|mdx)$/i.test(filePath || '') || this._reviewDialog) return;
+        if (this.hasUnsavedChanges && (!await this._saveFile(false) || this.hasUnsavedChanges)) return;
+        if (filePath !== this.currentFilePath) return;
+        const base = this._getCurrentContent();
+        const review = window.MditorReview.create(base);
+        const dialog = document.createElement('dialog');
+        dialog.className = 'md-review md-revision-editor';
+        dialog.setAttribute('aria-label', '修订模式');
+        const editor = document.createElement('textarea');
+        editor.setAttribute('aria-label', 'Markdown 修订稿');
+        editor.spellcheck = false;
+        editor.value = base;
+        const heading = document.createElement('h2');
+        heading.textContent = '修订 · ' + filePath.split(/[/\\]/).pop();
+        const head = document.createElement('header'); head.className = 'md-review-bar'; head.append(heading);
+        const footer = document.createElement('footer'); footer.className = 'md-review-bar';
+        const cancel = document.createElement('button'); cancel.textContent = '退出修订';
+        const compare = document.createElement('button'); compare.textContent = '审阅更改'; compare.className = 'md-review-primary';
+        const close = () => { dialog.close(); dialog.remove(); this._reviewDialog = null; };
+        const discard = () => { if (!dialog.dataset.busy && (editor.value === initial || window.confirm('放弃本次修订？'))) close(); };
+        const initial = editor.value;
+        // textarea 统一使用 LF；按原稿恢复未改行的换行，避免 CRLF 文件整篇被标红。
+        const draftText = () => {
+            if (editor.value === initial) return base;
+            const eol = base.match(/\r\n|\r|\n/)?.[0] || '\n';
+            if (!base.includes('\r')) return editor.value;
+            return window.MditorReview.restoreLineEndings(base, editor.value, eol);
+        };
+        cancel.onclick = discard;
+        dialog.addEventListener('cancel', e => { e.preventDefault(); discard(); });
+        const inspect = (saveAs = false) => {
+            if (dialog.dataset.busy || document.querySelector('dialog.md-review:not(.md-revision-editor)[open]')) return;
+            review.open(draftText(), {
+                onBack: () => editor.focus(), onCancel: discard,
+                onApply: async text => {
+                    if (text === base) { close(); return; }
+                    dialog.dataset.busy = '1'; editor.readOnly = true; compare.disabled = cancel.disabled = true;
+                    try {
+                        if (filePath !== this.currentFilePath) throw Error('当前文档已切换');
+                        const result = await window.electronAPI.applyMdReview(filePath, base, text, saveAs);
+                        if (result?.canceled) return;
+                        if (!result?.success) throw Error(result?.error || '保存失败');
+                        close();
+                        this.currentFilePath = result.filePath || filePath;
+                        this._onFileLoaded(text, this.currentFilePath.split(/[/\\]/).pop());
+                    } catch (err) { window.alert(err.message); } finally {
+                        delete dialog.dataset.busy; editor.readOnly = false; compare.disabled = cancel.disabled = false;
+                    }
+                }
+            });
+        };
+        compare.onclick = () => inspect();
+        const saveCopy = document.createElement('button'); saveCopy.textContent = '另存修订稿'; saveCopy.onclick = () => inspect(true);
+        dialog.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); inspect(e.shiftKey); }
+        });
+        footer.append(cancel, saveCopy, compare); dialog.append(head, editor, footer);
+        document.body.append(dialog); this._reviewDialog = dialog; dialog.showModal(); editor.focus();
+    }
+
     async _handleFileDropdownAction(action) {
         this._hideFileDropdown();
+        if (action === 'review') return this._startReview();
 
         switch (action) {
             case 'open-file':
@@ -908,6 +975,7 @@ class App {
      */
     _bindKeyboardShortcuts() {
         document.addEventListener('keydown', (e) => {
+            if (this._reviewDialog) return;
             const mod = e.metaKey || e.ctrlKey;
             const keyLower = e.key.toLowerCase();
 
@@ -6262,6 +6330,9 @@ graph LR
      * 返回 true 表示可以关闭，false 表示取消关闭
      */
     async _handleWindowClose() {
+        if (this._reviewDialog) {
+            if (this._reviewDialog.dataset.busy || !window.confirm('退出修订并关闭窗口？')) return false;
+        }
         // 1. 检查未保存的正文内容
         if (this._hasPendingUnsavedContent()) {
             this._clearAutoSave();
