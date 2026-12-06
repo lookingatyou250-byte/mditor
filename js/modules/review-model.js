@@ -296,8 +296,10 @@
     }
 
     const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
-    function makeItem(base, after, prior) {
-        const before = base.text;
+    function diffText(before, after) {
+        if (before === after) {
+            return { changed: false, prefix: before.length, oldEnd: before.length, newEnd: after.length, before: '', after: '' };
+        }
         let prefix = 0, oldEnd = before.length, newEnd = after.length;
         // Segment only the two editable lines. With no segmenter, keep the whole
         // line rather than splitting a combining sequence or half a ZWJ emoji.
@@ -310,8 +312,19 @@
                 oldEnd -= oldParts[--i].length; newEnd -= newParts[--j].length;
             }
         }
+        return {
+            changed: true,
+            prefix,
+            oldEnd,
+            newEnd,
+            before: before.slice(prefix, oldEnd),
+            after: after.slice(prefix, newEnd)
+        };
+    }
+    function makeItem(base, after, prior) {
+        const d = diffText(base.text, after);
         return { ...(prior || { id: newId(), author: 'local', createdAt: new Date().toISOString(), reason: '', status: 'pending' }),
-            start: base.start + prefix, end: base.start + oldEnd, before: before.slice(prefix, oldEnd), after: after.slice(prefix, newEnd) };
+            start: base.start + d.prefix, end: base.start + d.oldEnd, before: d.before, after: d.after };
     }
 
     function editedBlock(index, block, draft) {
@@ -366,5 +379,5 @@
         validate(next.source, remaining);
         return { source: next.source, items: remaining };
     }
-    return Object.freeze({ mapBlocks, unwrapLines, propose, revise, resolve, validate });
+    return Object.freeze({ mapBlocks, unwrapLines, diffText, propose, revise, resolve, validate });
 });

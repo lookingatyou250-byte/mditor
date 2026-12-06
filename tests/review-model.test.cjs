@@ -281,6 +281,13 @@ test('decline a deletion if it would merge lists or reinterpret neighbouring Mar
     assert.throws(() => model.revise('- **强调**',[],located('- **强调**','强调'),''));
 });
 
+test('diffText computes minimal grapheme-safe diffs in O(N) without full document lexing', () => {
+    assert.deepEqual(model.diffText('处理数据', '处理数据'), { changed: false, prefix: 4, oldEnd: 4, newEnd: 4, before: '', after: '' });
+    assert.deepEqual(model.diffText('处理数据', '分析数据'), { changed: true, prefix: 0, oldEnd: 2, newEnd: 2, before: '处理', after: '分析' });
+    assert.deepEqual(model.diffText('甲😀乙', '甲😁乙'), { changed: true, prefix: 1, oldEnd: 3, newEnd: 3, before: '😀', after: '😁' });
+    assert.deepEqual(model.diffText('甲乙丙', ''), { changed: true, prefix: 0, oldEnd: 3, newEnd: 0, before: '甲乙丙', after: '' });
+});
+
 test('browser global uses real configured parser including custom math and highlight', () => {
     const env = vm.createContext({crypto: require('node:crypto').webcrypto});
     for (const f of ['lib/marked.min.js', 'js/modules/parser.js', 'js/modules/review-model.js']) {

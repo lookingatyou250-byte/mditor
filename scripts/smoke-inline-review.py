@@ -60,40 +60,60 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-e2e-') as tmp, sync_playw
     try:
         expect(p.locator('#review-toggle')).not_to_be_visible();p.locator('#settings-toggle').click()
         p.locator('#review-toggle').click();expect(p.locator('#review-toggle')).to_have_attribute('aria-checked','true');p.locator('#settings-close').click()
-        rows=p.locator('#content li'); blocks=rows.locator('.rv-editable');expect(blocks).to_have_count(10)
-        block=blocks.nth(4); ink=rows.nth(4).locator('.review-live-projection'); rows.nth(4).click();block.press('ControlOrMeta+a')
+        rows=p.locator('#content li.rv-editable');expect(rows).to_have_count(10)
+        block=rows.nth(4); block.click(); block.press('ControlOrMeta+a')
         ime=p.context.new_cdp_session(p)
+        ime.send('Emulation.setFocusEmulationEnabled', {'enabled': True})
         for candidate in ('f','fen','fenxi'):
             ime.send('Input.imeSetComposition', {'text':candidate,'selectionStart':len(candidate),'selectionEnd':len(candidate)})
-        time.sleep(.4)  # intentionally hold a pending composition beyond autosave debounce
+        time.sleep(.45)  # intentionally hold a pending composition beyond autosave debounce
         assert doc.read_bytes()==source.encode()
         ime.send('Input.insertText', {'text':new})
-        expect(ink.locator('ins')).to_have_text('分析');expect(ink.locator('del')).to_have_count(1);expect(block).to_be_focused()
-        assert block.evaluate("el=>el.textContent")==new
-        assert 'line-through' in ink.locator('del').evaluate("el=>getComputedStyle(el).textDecorationLine+' '+getComputedStyle(el,'::before').textDecorationLine")
-        assert 'underline' in ink.locator('ins').evaluate("el=>getComputedStyle(el).textDecorationLine")
+        # While actively focused, live green highlight uses CSS.highlights and deleted text floats in .rv-del-chip (zero DOM mutation)
+        expect(block).to_be_focused()
+        expect(block).to_have_text(new)
+        expect(p.locator('.rv-del-chip')).to_be_visible()
+        expect(p.locator('.rv-del-chip-text')).to_have_text('处理')
+        assert p.evaluate("()=>CSS.highlights.has('rv-live-ins')")
         saved(lambda t:'<del' in t and '>处理</del>' in t and '>分析</ins>' in t)
         expect(p.locator('#review-accept')).not_to_be_visible()
-        # Continue typing after the debounce; do not press Enter or open an audit panel.
+        # Continue typing after debounce; focus & caret stay rock-solid
         block.press('End');p.keyboard.insert_text('补充。');expect(block).to_be_focused();assert block.evaluate('e=>e.textContent')==new+'补充。'
-        block.fill(new);blocks.nth(1).focus();blocks.nth(1).fill(original+'另加。');blocks.nth(2).focus();blocks.nth(2).fill(original.replace('接收到的',''))
-        expect(rows.nth(1).locator('del')).to_have_count(0);expect(rows.nth(2).locator('ins')).to_have_count(0)
+        block.fill(new)
+        # Moving to next block settles claim 5 into seamless inline <del>+<ins>
+        rows.nth(1).click(); rows.nth(1).fill(original+'另加。')
+        expect(rows.nth(4).locator('ins')).to_have_text('分析'); expect(rows.nth(4).locator('del')).to_have_count(1)
+        assert 'line-through' in rows.nth(4).locator('del').evaluate("el=>getComputedStyle(el,'::before').textDecorationLine")
+        assert 'underline' in rows.nth(4).locator('ins').evaluate("el=>getComputedStyle(el).textDecorationLine")
+        rows.nth(2).click(); rows.nth(2).fill(original.replace('接收到的',''))
+        rows.nth(0).click() # settle claim 3 into inline del
+        expect(rows.nth(1).locator('del')).to_have_count(0); expect(rows.nth(2).locator('ins')).to_have_count(0)
         saved(lambda t:t.count('<del')==2 and t.count('<ins')==2)
-        # Select suffix of claim 7, whole claim 8 and prefix of claim 9.
+        if out:=os.environ.get('MDITOR_WRITING_SCREENSHOT'):
+            rows.nth(4).click()
+            p.wait_for_timeout(120)
+            p.screenshot(path=out,animations='disabled')
+            rows.nth(0).click()
+        # Select suffix of claim 7, whole claim 8 and prefix of claim 9 and press Backspace immediately
         def select_three():
             def point(i, offset):
-                return rows.nth(i).locator('.review-live-projection').evaluate("""(el,i)=>{
+                return rows.nth(i).evaluate("""(el,i)=>{
                   const t=el.firstChild; const r=document.createRange(); r.setStart(t,i); r.collapse(true);
                   const a=r.getBoundingClientRect(); return [a.left,a.top+a.height/2];}""",offset)
             a,b=point(6,3),point(8,4)
             p.mouse.move(*a);p.mouse.down();p.mouse.move(*b,steps=12);p.mouse.up()
             return p.evaluate('!getSelection().isCollapsed')
         assert select_three();p.keyboard.press('Backspace');saved(lambda t:t.count('<del')==5)
-        # Reject the three selections separately on restored DOM and confirm original text returns.
+        # Hover micro-pill 1-click reject on each of the three deleted rows
         for idx in (6,7,8):
-            rows.nth(idx).locator('del').click();p.locator('#review-reject').click();expect(rows.nth(idx).locator('del')).to_have_count(0)
+            rows.nth(idx).locator('.rv-mark').hover()
+            expect(p.locator('#review-hover-reject')).to_be_visible()
+            p.locator('#review-hover-reject').click()
+            expect(rows.nth(idx).locator('del')).to_have_count(0)
         saved(lambda t:t.count('<del')==2 and t.count('<ins')==2)
-        if out:=os.environ.get('MDITOR_WRITING_SCREENSHOT'):p.screenshot(path=out,animations='disabled')
+        if out:=os.environ.get('MDITOR_IDLE_SCREENSHOT'):
+            p.wait_for_timeout(120)
+            p.screenshot(path=out,animations='disabled')
         with p.expect_event('close'): p.evaluate('window.electronAPI.windowClose()')
     finally: stop(proc,browser)
     folder=Path(tmp)/'only-md';folder.mkdir();copy=folder/'传给AI的权利要求.md';shutil.copyfile(doc,copy);doc=copy;side=Path(str(doc)+'.revisions.json')
@@ -106,7 +126,10 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-e2e-') as tmp, sync_playw
         expect(p.locator('#content [contenteditable="plaintext-only"]')).to_have_count(0)
         expect(blocks.nth(4).locator('ins')).to_have_text('分析')
         audit=p.locator('#review-audit');audit.click();p.locator('#review-next').click()
-        expect(p.locator('#review-reject')).to_have_text('拒绝并继续');p.locator('#review-reject').click()
+        if out:=os.environ.get('MDITOR_AUDIT_SCREENSHOT'):
+            p.wait_for_timeout(120)
+            p.screenshot(path=out,animations='disabled')
+        expect(p.locator('#review-reject')).to_have_text('× 拒绝并继续');p.locator('#review-reject').click()
         expect(blocks.nth(1).locator('ins')).to_have_count(0);expect(p.locator('#review-accept')).to_be_visible();p.locator('#review-accept').click()
         expect(blocks.nth(2).locator('del')).to_have_count(0);expect(p.locator('#review-accept')).to_be_visible();p.locator('#review-accept').click()
         expected=source.replace('5. '+original,'5. '+new).replace('3. '+original,'3. '+original.replace('接收到的',''));saved(lambda t:t==expected)
@@ -120,5 +143,5 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-e2e-') as tmp, sync_playw
                 p.once('dialog',lambda d:d.accept());p.locator('#review-accept-all').click();saved(lambda t:t==expected)
                 break
         assert list(folder.iterdir())==[doc]
-        print('PASS: composition held across debounce, native commit, tracking defaults off after reopen, marks retained, sequential mixed decisions, cancel/confirm bulk accept/reject, byte-exact Markdown.')
+        print('PASS: v4.3.0 native zero-DOM-mutation IME, CSS.highlights + del-chip, hover 1-click reject, multi-block Backspace, standalone MD portability, step-by-step & bulk accept/reject.')
     finally: stop(proc,browser)

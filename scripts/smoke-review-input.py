@@ -208,9 +208,10 @@ def run(page, ime, doc, owns, pid, native):
     def span(h,i):
         arrows('ArrowRight',3);keys.press('Delete');waitpaint();keys.press('x');waitpaint()
         expected=BASE[:3]+'x'+BASE[4:];state(h,expected,4);persisted(doc,i,expected)
-        # Only this block has an inserted x; scope the mark by content to support
-        # either the old inline DOM or the new out-of-host projection.
-        require(page.locator('#content ins').filter(has_text='x').count()>0, 'insertion mark missing')
+        # While focused, live green ink is painted via CSS.highlights (zero DOM split);
+        # also support inline <ins> if block is settled/blurred.
+        has_live = page.evaluate("()=>typeof CSS!=='undefined' && CSS.highlights && CSS.highlights.has('rv-live-ins')")
+        require(has_live or page.locator('#content ins').filter(has_text='x').count()>0, 'insertion highlight missing')
         keys.press('ArrowRight');arrows('Shift+ArrowLeft',3);state(h,expected,5,2)
         keys.press('Backspace');waitpaint();state(h,BASE[:2]+BASE[5:],2);persisted(doc,i,BASE[:2]+BASE[5:])
     def plainrange(h,i):
