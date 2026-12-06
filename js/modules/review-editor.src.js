@@ -213,6 +213,30 @@ function buildLivePreviewDecos(view, items) {
                 } else {
                     decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
                 }
+            } else if (name === 'FencedCode') {
+                const startLine = state.doc.lineAt(from).number;
+                const endLine = state.doc.lineAt(Math.max(from, to - 1)).number;
+                for (let ln = startLine; ln <= endLine; ln++) {
+                    const line = state.doc.line(ln);
+                    decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-lp-codeblock' }) });
+                }
+            } else if (name === 'Link') {
+                const active = selectionOverlapsRange(state.selection, from, to);
+                const touched = itemsTouchRange(items, from, to);
+                const text = state.doc.sliceString(from, to);
+                const split = text.indexOf('](');
+                if (split > 1 && text.startsWith('[') && text.endsWith(')')) {
+                    decos.push({ from: from + 1, to: from + split, deco: Decoration.mark({ class: 'cm-lp-link' }) });
+                    if (!active && !touched) {
+                        decos.push({ from, to: from + 1, deco: Decoration.replace({}) });
+                        decos.push({ from: from + split, to, deco: Decoration.replace({}) });
+                    } else {
+                        decos.push({ from, to: from + 1, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
+                        decos.push({ from: from + split, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
+                    }
+                }
+            } else if (name === 'HTMLTag') {
+                decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
             }
         }
     });
@@ -599,6 +623,17 @@ class MditorReviewEditor {
     setActiveMark(id) {
         if (!this.view) return;
         this.view.dispatch({ effects: setActiveMarkEffect.of(id || null) });
+    }
+
+    scrollToLine(lineNumber) {
+        if (!this.view) return;
+        const clamped = Math.max(1, Math.min(this.view.state.doc.lines, Number(lineNumber) || 1));
+        const line = this.view.state.doc.line(clamped);
+        this.view.dispatch({
+            selection: { anchor: line.from },
+            effects: EditorView.scrollIntoView(line.from, { y: 'start', yMargin: 48 })
+        });
+        this.view.focus();
     }
 
     scrollToRevision(id) {

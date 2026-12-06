@@ -443,6 +443,9 @@ class App {
         });
 
         this.eventBus.on(Events.OUTLINE_NAVIGATE, (headingId) => {
+            if (!this.isEditMode && this.review?.editing && this.review.scrollToHeading?.(headingId)) {
+                return;
+            }
             this.renderer.scrollToHeading(headingId);
         });
 
@@ -5520,8 +5523,11 @@ graph LR
         const fileName = this.elements.fileName?.textContent || '未命名';
         const filePath = this.currentFilePath || null;
 
-        if (this.isEditMode && this.editor?.view) {
-            const view = this.editor.view;
+        const activeCmView = this.isEditMode
+            ? this.editor?.view
+            : (this.review?.editing ? this.review.editor?.view : null);
+        if (activeCmView) {
+            const view = activeCmView;
             const { from, to } = view.state.selection.main;
             if (from === to) return null;
             const quote = view.state.sliceDoc(from, to).trim();
@@ -5617,7 +5623,10 @@ graph LR
     }
 
     _findNearestHeadingByLine(lineNum) {
-        const outline = this.parser.extractOutline(this.currentContent || '');
+        const src = (!this.isEditMode && this.review?.editing && this.review.currentDoc)
+            ? this.review.currentDoc
+            : (this.currentContent || '');
+        const outline = this.parser.extractOutline(src);
         let found = '';
         for (const item of outline) {
             if (item.line <= lineNum) {
@@ -6159,9 +6168,12 @@ graph LR
 
         const lowerQuery = query.toLowerCase();
 
-        if (this.isEditMode && this.editor?.view) {
-            // 编辑模式：在 CodeMirror 文档中定位所有匹配位置
-            const text = this.editor.getValue();
+        const searchCmView = this.isEditMode
+            ? this.editor?.view
+            : (this.review?.editing ? this.review.editor?.view : null);
+        if (searchCmView) {
+            // 源码编辑或原位修订模式：直接在 CodeMirror 文档中定位所有匹配位置
+            const text = searchCmView.state.doc.toString();
             const lowerText = text.toLowerCase();
             let pos = 0;
             while (pos < lowerText.length) {
@@ -6243,9 +6255,12 @@ graph LR
             this.elements.searchCount.textContent = `${this.searchIndex + 1} / ${total}`;
         }
 
-        if (this.isEditMode && this.editor?.view) {
+        const activeSearchView = this.isEditMode
+            ? this.editor?.view
+            : (this.review?.editing ? this.review.editor?.view : null);
+        if (activeSearchView) {
             const match = this.searchMatches[this.searchIndex];
-            this.editor.view.dispatch({
+            activeSearchView.dispatch({
                 selection: { anchor: match.from, head: match.to },
                 scrollIntoView: true
             });

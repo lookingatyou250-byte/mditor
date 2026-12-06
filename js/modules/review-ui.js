@@ -351,7 +351,7 @@
         _locked() {
             return !this.path || Boolean(
                 this.conflict || this.app.hasUnsavedChanges || this.app.isEditMode ||
-                this.app.currentFilePath !== this.path || this.source !== this.app.currentContent || this.token == null
+                this.app.currentFilePath !== this.path || this.savedBase !== this.app.currentContent || this.token == null
             );
         }
 
@@ -417,9 +417,9 @@
                     this.dirty = true;
                     this.changeSeq++;
                     this.app._updateWordCount?.(current);
-                    if (baseChanged && this.app.currentContent !== base) {
-                        // Keep app.currentContent aligned with base on disk once persisted
-                    }
+                    const docName = this.app.elements?.fileName?.textContent || this.path;
+                    const outline = this.app.parser?.extractOutline?.(current, docName);
+                    if (outline) this.app.eventBus.emit('outline:updated', outline);
                     this._hideHoverPill();
                     this._sync();
                     if (!composing) {
@@ -641,6 +641,16 @@
             this.load = run;
             this._sync();
             return run;
+        }
+
+        scrollToHeading(headingId) {
+            if (!this.editing || !this.editor) return false;
+            const docName = this.app.elements?.fileName?.textContent || this.path;
+            const outline = this.app.parser?.extractOutline?.(this.currentDoc, docName) || [];
+            const found = outline.find(h => h.id === headingId);
+            if (!found) return false;
+            this.editor.scrollToLine(found.line);
+            return true;
         }
 
         repaint() {

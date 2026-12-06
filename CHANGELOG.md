@@ -2,6 +2,13 @@
 
 All notable changes to **mditor** are documented in this file.
 
+## [4.4.1] - 2026-12-06
+
+### Hardening & Polish
+- 修复在原位修订中连续快速点击「接受 / 拒绝」或紧接着按 `⌘Z` 撤销时可能触发的短暂锁定竞态。
+- 原位修订画布完整打通 **页内查找（`⌘F` / `Ctrl+F`）**、**划词引用发给 DSH（`⌘L` / `Ctrl+L`）** 以及 **左侧大纲实时同步与点击跳转**。
+- Live-Preview 新增链接 `[文字](url)` 隐藏地址、围栏代码块柔和排版以及 HTML 标签淡显。
+
 ## [4.4.0] - 2026-12-06
 
 ### Major Upgrade — Word-Grade Track Changes + Typora Live Preview
