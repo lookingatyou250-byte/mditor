@@ -5,6 +5,49 @@ const os = require('os');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { execFile } = require('child_process');
 const fileTypes = require('./js/core/fileTypes');
+const review = require('./js/core/review-store');
+
+function bindFile(state, file, content, diskHash) {
+    if (!state) return;
+    state.filePath = file;
+    state.logicalHash = review.isMarkdown(file) && typeof content === 'string' ? review.hash(content) : null;
+    state.fileHash = diskHash || state.logicalHash;
+    state.reviewToken = null;
+}
+
+// Peers explicitly reload; never advance their optimistic token on a notice.
+function notifyReviewChange(senderId, file) {
+    for (const win of BrowserWindow.getAllWindows()) {
+        if (win.isDestroyed() || win.webContents.id === senderId) continue;
+        const target = windowStates.get(win.webContents.id)?.filePath;
+        if (target && path.resolve(target) === path.resolve(file)) {
+            try { win.webContents.send('review-changed', { filePath: target }); } catch { /* window closed */ }
+        }
+    }
+}
+
+function reviewIPC(operation, event, file, ...args) {
+    const state = windowStates.get(event.sender.id);
+    try {
+        if (!state || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) throw new Error('无效的文件窗口');
+        if (operation === 'save' && (!state.reviewToken || state.reviewToken !== args[0])) throw new Error('修订版本已过期，请重新打开文件。');
+        const result = review[operation](state.filePath, file, ...args);
+        state.reviewToken = result.token;
+        const source = operation === 'load' ? args[0] : args[2];
+        state.logicalHash = review.hash(source);
+        state.fileHash = result.diskHash;
+        delete result.diskHash;
+        if (operation === 'save') {
+            if (args[1] !== source) state.lastSelfWriteTime = Date.now();
+            if (args[0] !== result.token) notifyReviewChange(event.sender.id, file);
+        }
+        return result;
+    } catch (e) {
+        return { ok: false, token: null, ...(operation === 'load' ? { items: [] } : {}), error: e.message };
+    }
+}
+ipcMain.handle('review-load', (event, ...args) => reviewIPC('load', event, ...args));
+ipcMain.handle('review-save', (event, ...args) => reviewIPC('save', event, ...args));
 
 const MAX_TEXT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB 防卡死保护
 
@@ -30,7 +73,10 @@ function readTextFileSafe(filePath) {
         if (fileTypes.isBinaryBuffer(buf)) {
             return { ok: false, error: '检测到二进制内容，不支持打开此类文件' };
         }
-        return { ok: true, content: buf.toString('utf-8') };
+        const raw = buf.toString('utf-8');
+        if (!review.isMarkdown(filePath)) return { ok: true, content: raw };
+        if (!Buffer.from(raw).equals(buf)) throw new Error('Markdown 文件不是有效的 UTF-8 文本。');
+        return { ok: true, content: review.decode(raw).base, diskHash: review.hash(buf) };
     } catch (e) {
         return { ok: false, error: e.message };
     }
@@ -144,13 +190,20 @@ function watchWindowFile(win, filePath) {
             }
             state.watchDebounce = setTimeout(() => {
                 if (win.isDestroyed()) return;
-                // 忽略自身刚保存触发的事件
-                if (Date.now() - (state.lastSelfWriteTime || 0) < 900) {
-                    return;
-                }
                 if (!fs.existsSync(normalized)) return;
                 try {
-                    const content = fs.readFileSync(normalized, 'utf-8');
+                    const result = readTextFileSafe(normalized);
+                    if (review.isMarkdown(normalized)) {
+                        if (result.diskHash === state.fileHash) return;
+                        // Pending-only changes can leave the logical base identical.
+                        // Never advance this window's optimistic baseline on a notification.
+                        if (!result.ok || review.hash(result.content) === state.logicalHash) {
+                            win.webContents.send('review-changed', { filePath: normalized });
+                            return;
+                        }
+                    } else if (Date.now() - (state.lastSelfWriteTime || 0) < 900) return;
+                    if (!result.ok) return;
+                    const content = result.content;
                     win.webContents.send('file-externally-changed', {
                         filePath: normalized,
                         fileName: path.basename(normalized),
@@ -225,33 +278,8 @@ function openFileInApp(filePath) {
         }
     }
 
-    // 2. 若已有未关联文件的初始窗口（如欢迎/演示页），直接复用该窗口
-    for (const win of BrowserWindow.getAllWindows()) {
-        if (win.isDestroyed()) continue;
-        const state = windowStates.get(win.webContents.id);
-        if (state && !state.filePath && !state.pendingFile) {
-            const readRes = readTextFileSafe(normalized);
-            if (!readRes.ok) {
-                if (win.isMinimized()) win.restore();
-                win.focus();
-                win.webContents.send('file-opened', { error: readRes.error });
-                return;
-            }
-            state.filePath = normalized;
-            app.addRecentDocument(normalized);
-            watchWindowFile(win, normalized);
-            win.webContents.send('file-opened', {
-                content: readRes.content,
-                fileName: path.basename(normalized),
-                filePath: normalized
-            });
-            if (win.isMinimized()) win.restore();
-            win.focus();
-            return;
-        }
-    }
-
-    // 3. 否则创建新窗口
+    // An unassociated window can contain a live untitled draft. Never replace it.
+    // Open Finder/Explorer requests in a separate window unless already open.
     createWindow(normalized);
 }
 
@@ -333,21 +361,20 @@ function createWindow(filePathToOpen = null) {
     // 保存 ID 用于清理（因为 closed 事件时 webContents 已销毁）
     const webContentsId = win.webContents.id;
 
-    // 窗口即将关闭时询问是否保存高亮或未保存内容（若渲染进程未就绪则直接放行，杜绝卡死）
+    // A second close during an async save/prompt must not bypass the first.
+    let closePending = false;
     win.on('close', async (e) => {
         e.preventDefault();
-
+        if (closePending) return;
+        closePending = true;
         try {
             const canClose = await win.webContents.executeJavaScript(
                 '(window.app && typeof window.app._handleWindowClose === "function") ? window.app._handleWindowClose() : true'
             );
-            if (canClose !== false) {
-                win.destroy();
-            }
+            if (canClose === true && !win.isDestroyed()) win.destroy();
         } catch (error) {
-            console.error('检查关闭条件失败:', error);
-            win.destroy();
-        }
+            console.error('检查关闭条件失败，已保留窗口:', error);
+        } finally { closePending = false; }
     });
 
     // 窗口关闭时清理状态和文件监听
@@ -391,7 +418,7 @@ ipcMain.handle('get-initial-file', async (event) => {
             state.filePath = null;
             return { error: readRes.error };
         }
-        state.filePath = target;
+        bindFile(state, target, readRes.content, readRes.diskHash);
         app.addRecentDocument(state.filePath);
         watchWindowFile(win, state.filePath);
         return {
@@ -424,7 +451,7 @@ ipcMain.handle('open-file-dialog', async (event) => {
             return { error: readRes.error };
         }
         const state = windowStates.get(event.sender.id);
-        if (state) state.filePath = filePath;
+        bindFile(state, filePath, readRes.content, readRes.diskHash);
         app.addRecentDocument(filePath);
         watchWindowFile(win, filePath);
         return {
@@ -531,6 +558,8 @@ ipcMain.handle('export-pdf', async (event, defaultName) => {
             pageSize: 'A4',
             margins: { top: 0.4, bottom: 0.4, left: 0.4, right: 0.4 }
         });
+        if (path.extname(saveResult.filePath).toLowerCase() !== '.pdf') throw new Error('导出文件必须使用 .pdf 扩展名。');
+        review.guardOrdinary(saveResult.filePath);
         fs.writeFileSync(saveResult.filePath, pdfBuffer);
         return {
             success: true,
@@ -542,43 +571,27 @@ ipcMain.handle('export-pdf', async (event, defaultName) => {
     }
 });
 
-// 修订仅能更新当前窗口已打开的 Markdown；落盘前复核原稿。
-ipcMain.handle('apply-md-review', async (event, { filePath, base, content, saveAs }) => {
-    const state = windowStates.get(event.sender.id);
-    if (!state?.filePath || state.filePath !== filePath || !/\.(md|markdown|mdown|mkd|mdx)$/i.test(filePath) ||
-        typeof base !== 'string' || typeof content !== 'string') return { error: '当前文档已切换' };
-    try {
-        if (saveAs) {
-            const win = BrowserWindow.fromWebContents(event.sender);
-            const ext = path.extname(filePath);
-            const pick = await dialog.showSaveDialog(win, { defaultPath: filePath.slice(0, -ext.length) + '-修订' + ext });
-            if (pick.canceled || !pick.filePath) return { canceled: true };
-            if (state.filePath !== filePath) return { error: '当前文档已切换' };
-            // 副本必须是新文件；也避免通过别名或符号链接覆盖冲突的原稿。
-            fs.writeFileSync(pick.filePath, content, { encoding: 'utf8', flag: 'wx' });
-            state.filePath = pick.filePath; watchWindowFile(win, pick.filePath); app.addRecentDocument(pick.filePath);
-            return { success: true, filePath: pick.filePath };
-        }
-        if (fs.readFileSync(filePath, 'utf8') !== base) return { error: '原稿已在磁盘上变更，请另存修订稿' };
-        if (content !== base) {
-            fs.writeFileSync(filePath, content, 'utf8');
-            state.lastSelfWriteTime = Date.now();
-        }
-        return { success: true };
-    } catch (e) { return { error: e.message }; }
-});
-
 // 保存文件
-ipcMain.handle('save-file', async (event, { content, forceDialog }) => {
+ipcMain.handle('save-file', async (event, { content, forceDialog, expectedPath }) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const state = windowStates.get(event.sender.id);
     const currentPath = state?.filePath;
+    if (!state || (expectedPath !== undefined && expectedPath !== currentPath)) return { success: false, error: '当前文件已切换，未保存。' };
+    const initialHash = state.fileHash, initialToken = state.reviewToken;
+    try {
+        if (currentPath && forceDialog) review.transferSource(currentPath, initialHash, initialToken, content);
+        else {
+            review.guardOrdinary(currentPath);
+            if (currentPath) review.guardBaseline(currentPath, initialHash, initialToken);
+        }
+    } catch (e) { return { success: false, error: e.message }; }
 
     // 如果有当前文件路径且不强制弹窗，直接保存
     if (currentPath && !forceDialog) {
         try {
-            if (state) state.lastSelfWriteTime = Date.now();
-            fs.writeFileSync(currentPath, content, 'utf-8');
+            review.writeOrdinary(currentPath, content, state.fileHash);
+            bindFile(state, currentPath, content);
+            state.lastSelfWriteTime = Date.now();
             watchWindowFile(win, currentPath);
             return { success: true, filePath: currentPath, fileName: path.basename(currentPath) };
         } catch (e) {
@@ -600,9 +613,17 @@ ipcMain.handle('save-file', async (event, { content, forceDialog }) => {
     }
 
     try {
-        if (state) state.lastSelfWriteTime = Date.now();
-        fs.writeFileSync(result.filePath, content, 'utf-8');
-        if (state) state.filePath = result.filePath;
+        if (state.filePath !== currentPath || state.fileHash !== initialHash || state.reviewToken !== initialToken) throw new Error('文件在另存过程中发生变更，请重新操作。');
+        const raw = currentPath ? review.transferSource(currentPath, initialHash, initialToken, content) : null;
+        if (raw !== null) {
+            const token = review.copyMarked(currentPath, result.filePath, raw);
+            bindFile(state, result.filePath, content, initialHash);
+            state.reviewToken = token;
+        } else {
+            review.writeOrdinary(result.filePath, content, result.filePath === currentPath ? state.fileHash : undefined);
+            bindFile(state, result.filePath, content);
+        }
+        state.lastSelfWriteTime = Date.now();
         app.addRecentDocument(result.filePath);
         watchWindowFile(win, result.filePath);
         return { success: true, filePath: result.filePath, fileName: path.basename(result.filePath) };
@@ -618,13 +639,15 @@ ipcMain.handle('set-current-file', async (event, filePath) => {
     if (!state) return false;
 
     if (filePath && fs.existsSync(filePath)) {
-        state.filePath = path.normalize(filePath);
+        const readRes = readTextFileSafe(filePath);
+        if (!readRes.ok) return false;
+        bindFile(state, path.normalize(filePath), readRes.content, readRes.diskHash);
         app.addRecentDocument(state.filePath);
         watchWindowFile(win, state.filePath);
         return true;
     }
 
-    state.filePath = null;
+    bindFile(state, null, null);
     clearWindowWatcher(state);
     return true;
 });
@@ -723,7 +746,7 @@ ipcMain.handle('open-local-link', async (event, { href, baseDir, openInNewWindow
         if (!readRes.ok) {
             return { ok: false, error: readRes.error };
         }
-        if (state) state.filePath = resolvedPath;
+        bindFile(state, resolvedPath, readRes.content, readRes.diskHash);
         app.addRecentDocument(resolvedPath);
         watchWindowFile(win, resolvedPath);
         return {
@@ -867,8 +890,14 @@ ipcMain.handle('read-directory', async (event, dirPath) => {
 // 重命名文件
 ipcMain.handle('rename-file', async (event, { oldPath, newName }) => {
     try {
+        const state = windowStates.get(event.sender.id);
+        if (!state?.filePath || path.resolve(oldPath) !== path.resolve(state.filePath)) throw new Error('只能重命名当前文件');
+        if (!newName || newName === '.' || newName === '..' || /[\\/]/.test(newName)) throw new Error('文件名无效');
         const dir = path.dirname(oldPath);
         const newPath = path.join(dir, newName);
+        const marked = review.transferSource(oldPath, state.fileHash, state.reviewToken);
+        if (marked !== null && !review.isMarkdown(newPath)) throw new Error('带修订文档必须保留 Markdown 扩展名。');
+        if (newPath !== oldPath) review.guardOrdinary(newPath);
 
         // 检查新文件名是否已存在
         if (fs.existsSync(newPath) && newPath !== oldPath) {
@@ -879,11 +908,10 @@ ipcMain.handle('rename-file', async (event, { oldPath, newName }) => {
 
         // 更新窗口状态与文件监听
         const win = BrowserWindow.fromWebContents(event.sender);
-        const state = windowStates.get(event.sender.id);
-        if (state) {
-            state.lastSelfWriteTime = Date.now();
-            state.filePath = newPath;
-        }
+        state.lastSelfWriteTime = Date.now();
+        state.filePath = newPath;
+        state.reviewToken = null;
+        if (review.isMarkdown(newPath) && !review.isMarkdown(oldPath)) state.fileHash = review.hash(fs.readFileSync(newPath));
         watchWindowFile(win, newPath);
 
         return { success: true, filePath: newPath, fileName: newName };
@@ -909,7 +937,7 @@ ipcMain.handle('read-file', async (event, filePath) => {
         return { error: readRes.error };
     }
     const state = windowStates.get(event.sender.id);
-    if (state) state.filePath = filePath;
+    bindFile(state, filePath, readRes.content, readRes.diskHash);
     app.addRecentDocument(filePath);
     watchWindowFile(win, filePath);
     return {

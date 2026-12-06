@@ -173,6 +173,13 @@ class App {
         this._initZoomShortcut();  // 初始化 Cmd/Ctrl+滚轮缩放
         this._initLiveReload();    // 初始化外部文件变更热刷新
         this._loadCustomColors();  // 加载自定义颜色
+        this.review = new window.ReviewUI(this);
+        window.electronAPI?.onReviewChanged?.(async ({filePath}) => {
+            if (this.currentFilePath !== filePath || this.hasUnsavedChanges) return;
+            if (await this.review.beforeLeave() && this.currentFilePath === filePath && !this.hasUnsavedChanges) {
+                await this.review.refreshDocument();
+            }
+        });
         this._checkInitialFile();
     }
 
@@ -371,12 +378,17 @@ class App {
      */
     _bindEvents() {
         // 文件事件（拖拽或原生文件选择器触发）
-        this.eventBus.on(Events.FILE_LOADED, ({ content, fileName, filePath }) => {
-            if (filePath) {
-                this.currentFilePath = filePath;
-                this.filetreeRoot = null;
-                window.electronAPI?.setCurrentFile?.(filePath);
+        this.eventBus.on(Events.FILE_LOADED, async ({ content, fileName, filePath }) => {
+            if (!(await this._confirmUnsavedChangesBeforeOpen())) return;
+            if (filePath && window.electronAPI?.readFile) {
+                const result = await window.electronAPI.readFile(filePath);
+                if (typeof result?.content !== 'string') { this._showToast(result?.error || '无法打开文件', 'error'); return; }
+                content = result.content; fileName = result.fileName;
+            } else if (window.electronAPI?.setCurrentFile) {
+                await window.electronAPI.setCurrentFile(filePath || null);
             }
+            this.currentFilePath = filePath || null;
+            this.filetreeRoot = null;
             this._onFileLoaded(content, fileName);
             if (filePath) {
                 this._loadFileTree();
@@ -446,7 +458,6 @@ class App {
      * 处理 macOS 原生菜单栏触发的动作
      */
     _handleMenuAction(action) {
-        if (this._reviewDialog) return;
         switch (action) {
             case 'new-file':
                 this._newFile();
@@ -687,8 +698,6 @@ class App {
         const dropdown = this.elements.fileDropdown;
         if (!dropdown) return;
 
-        const reviewAction = dropdown.querySelector('[data-action="review"]');
-        if (reviewAction) reviewAction.style.display = /\.(md|markdown|mdown|mkd|mdx)$/i.test(this.currentFilePath || '') ? 'flex' : 'none';
         // 更新菜单项状态
         const showInFolderItem = dropdown.querySelector('[data-action="show-in-folder"]');
         if (showInFolderItem) {
@@ -710,72 +719,8 @@ class App {
     /**
      * 处理文件下拉菜单动作
      */
-    async _startReview() {
-        const filePath = this.currentFilePath;
-        if (!/\.(md|markdown|mdown|mkd|mdx)$/i.test(filePath || '') || this._reviewDialog) return;
-        if (this.hasUnsavedChanges && (!await this._saveFile(false) || this.hasUnsavedChanges)) return;
-        if (filePath !== this.currentFilePath) return;
-        const base = this._getCurrentContent();
-        const review = window.MditorReview.create(base);
-        const dialog = document.createElement('dialog');
-        dialog.className = 'md-review md-revision-editor';
-        dialog.setAttribute('aria-label', '修订模式');
-        const editor = document.createElement('textarea');
-        editor.setAttribute('aria-label', 'Markdown 修订稿');
-        editor.spellcheck = false;
-        editor.value = base;
-        const heading = document.createElement('h2');
-        heading.textContent = '修订 · ' + filePath.split(/[/\\]/).pop();
-        const head = document.createElement('header'); head.className = 'md-review-bar'; head.append(heading);
-        const footer = document.createElement('footer'); footer.className = 'md-review-bar';
-        const cancel = document.createElement('button'); cancel.textContent = '退出修订';
-        const compare = document.createElement('button'); compare.textContent = '审阅更改'; compare.className = 'md-review-primary';
-        const close = () => { dialog.close(); dialog.remove(); this._reviewDialog = null; };
-        const discard = () => { if (!dialog.dataset.busy && (editor.value === initial || window.confirm('放弃本次修订？'))) close(); };
-        const initial = editor.value;
-        // textarea 统一使用 LF；按原稿恢复未改行的换行，避免 CRLF 文件整篇被标红。
-        const draftText = () => {
-            if (editor.value === initial) return base;
-            const eol = base.match(/\r\n|\r|\n/)?.[0] || '\n';
-            if (!base.includes('\r')) return editor.value;
-            return window.MditorReview.restoreLineEndings(base, editor.value, eol);
-        };
-        cancel.onclick = discard;
-        dialog.addEventListener('cancel', e => { e.preventDefault(); discard(); });
-        const inspect = (saveAs = false) => {
-            if (dialog.dataset.busy || document.querySelector('dialog.md-review:not(.md-revision-editor)[open]')) return;
-            review.open(draftText(), {
-                onBack: () => editor.focus(), onCancel: discard,
-                onApply: async text => {
-                    if (text === base) { close(); return; }
-                    dialog.dataset.busy = '1'; editor.readOnly = true; compare.disabled = cancel.disabled = true;
-                    try {
-                        if (filePath !== this.currentFilePath) throw Error('当前文档已切换');
-                        const result = await window.electronAPI.applyMdReview(filePath, base, text, saveAs);
-                        if (result?.canceled) return;
-                        if (!result?.success) throw Error(result?.error || '保存失败');
-                        close();
-                        this.currentFilePath = result.filePath || filePath;
-                        this._onFileLoaded(text, this.currentFilePath.split(/[/\\]/).pop());
-                    } catch (err) { window.alert(err.message); } finally {
-                        delete dialog.dataset.busy; editor.readOnly = false; compare.disabled = cancel.disabled = false;
-                    }
-                }
-            });
-        };
-        compare.onclick = () => inspect();
-        const saveCopy = document.createElement('button'); saveCopy.textContent = '另存修订稿'; saveCopy.onclick = () => inspect(true);
-        dialog.addEventListener('keydown', e => {
-            e.stopPropagation();
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); inspect(e.shiftKey); }
-        });
-        footer.append(cancel, saveCopy, compare); dialog.append(head, editor, footer);
-        document.body.append(dialog); this._reviewDialog = dialog; dialog.showModal(); editor.focus();
-    }
-
     async _handleFileDropdownAction(action) {
         this._hideFileDropdown();
-        if (action === 'review') return this._startReview();
 
         switch (action) {
             case 'open-file':
@@ -887,6 +832,7 @@ class App {
      * 完成重命名
      */
     async _finishRename() {
+        if (this.review && !(await this.review.beforeLeave())) return;
         const input = this.elements.fileRenameInput;
         if (!input || input.style.display === 'none') return;
 
@@ -917,6 +863,7 @@ class App {
                 this.currentFilePath = result.filePath;
                 this.elements.fileName.textContent = result.fileName;
                 this._moveQuoteFileContext(quoteFileKey, result.fileName);
+                this.review?.refreshDocument();
                 this._showToast(`已重命名为: ${result.fileName}`, 'success');
                 this._loadFileTree();
             } else {
@@ -975,7 +922,7 @@ class App {
      */
     _bindKeyboardShortcuts() {
         document.addEventListener('keydown', (e) => {
-            if (this._reviewDialog) return;
+            if (e.isComposing || e.keyCode === 229 || this.review?.activeEdit?.composing) return;
             const mod = e.metaKey || e.ctrlKey;
             const keyLower = e.key.toLowerCase();
 
@@ -1227,9 +1174,24 @@ class App {
         }
     }
 
-    /**
-     * 文件加载处理
-     */
+    // Called only after the main process has durably committed a review transaction.
+    // Never call _saveFile here: a review-only change must leave the Markdown untouched.
+    applyReviewSource(source) {
+        this._clearAutoSave();
+        this.currentContent = source;
+        this.hasUnsavedChanges = false;
+        this._updateSaveIndicator();
+        this._updateWordCount(source);
+        if (this.searchVisible) this._closeSearch();
+        this._saveHighlights();
+        const name = this.currentFilePath;
+        const outline = this.parser.extractOutline(source, name);
+        this.eventBus.emit(Events.CONTENT_PARSED, { html: this.parser.parse(source, name), outline });
+        this.eventBus.emit(Events.OUTLINE_UPDATED, outline);
+        this._restoreHighlights();
+        this.review?.repaint();
+    }
+
     _onFileLoaded(content, fileName) {
         // 清理上一个文档遗留的自动保存定时器
         this._clearAutoSave();
@@ -1303,6 +1265,8 @@ class App {
 
         this._showToast(`已加载: ${fileName}`, 'success');
 
+        this.review?.refreshDocument(true);
+
         // 空白文件自动进入编辑模式（并确保阅读区彻底隐藏）
         if (isEmptyDoc) {
             if (this.elements.content) {
@@ -1342,9 +1306,7 @@ class App {
         }
 
         // 若有未保存的本地修改且准备在当前窗口跳转，先自动保存已存在文件或提示
-        if (!openInNewWindow && this.hasUnsavedChanges && this.currentFilePath) {
-            await this._saveFile(false);
-        }
+        if (!openInNewWindow && !(await this._confirmUnsavedChangesBeforeOpen())) return;
 
         const baseDir = this.currentFilePath
             ? this.currentFilePath.replace(/\\/g, '/').replace(/\/[^/]+$/, '')
@@ -1394,9 +1356,7 @@ class App {
         const targetPath = this._navHistory[nextIndex];
         if (!targetPath || !window.electronAPI?.readFile) return;
 
-        if (this.hasUnsavedChanges && this.currentFilePath) {
-            await this._saveFile(false);
-        }
+        if (!(await this._confirmUnsavedChangesBeforeOpen())) return;
 
         const data = await window.electronAPI.readFile(targetPath);
         if (data && data.content !== undefined) {
@@ -1418,6 +1378,7 @@ class App {
      * 打开文件
      */
     async _openFile() {
+        if (!(await this._confirmUnsavedChangesBeforeOpen())) return;
         if (window.electronAPI?.openFileDialog) {
             const result = await window.electronAPI.openFileDialog();
             if (result && result.error) {
@@ -1453,6 +1414,7 @@ class App {
      * 加载指定文件夹到侧边栏文件树，并智能打开 README 或首个 Markdown 文档
      */
     async _loadFolderAsWorkspace(folderPath) {
+        if (!(await this._confirmUnsavedChangesBeforeOpen())) return;
         this.filetreeRoot = folderPath;
         this.sidebarMode = 'filetree';
         this._applySidebarMode();
@@ -1509,6 +1471,12 @@ class App {
      * 阅读模式下点击任务复选框，同步更新 Markdown 原文并自动保存
      */
     _toggleTaskInMarkdown(taskIndex, checked) {
+        if (this.review && !this.review.canEditSource()) {
+            const box = this.elements.content.querySelector(`input[data-task-index="${taskIndex}"]`);
+            if (box) box.checked = !checked;
+            this._showToast('请先处理待审修订，再更改任务列表', 'info');
+            return;
+        }
         if (!this.currentContent) return;
         const lines = this.currentContent.split('\n');
         let inCodeBlock = false;
@@ -1550,7 +1518,8 @@ class App {
     /**
      * 新建文件
      */
-    _newFile() {
+    async _newFile() {
+        if (this.review && !(await this._confirmUnsavedChangesBeforeOpen())) return;
         this._clearAutoSave();
 
         // 隐藏欢迎页
@@ -1574,6 +1543,7 @@ class App {
             this.editor.setValue('');
         }
 
+        this.review?.refreshDocument();
         this._setMode('edit');
         this.hasUnsavedChanges = false;
         this._updateSaveIndicator();
@@ -1606,6 +1576,15 @@ class App {
      * 保存文件
      */
     async _saveFile(forceDialog = false) {
+        if (this.review && !(await this.review.beforeLeave())) return false;
+        if (!forceDialog && (this.review?.editing || this.review?.items?.length) && !this.review?.conflict && !this.hasUnsavedChanges && !this.isEditMode) {
+            this._showToast('已保存，修订痕迹保留在 Markdown 中', 'success');
+            return true;
+        }
+        if (this.review?.conflict && !this.isEditMode) {
+            this._showToast('文件有冲突，未覆盖；请先重新检查', 'info');
+            return false;
+        }
         if (!window.electronAPI?.saveFile) {
             this._showToast('保存功能仅在桌面应用中可用', 'error');
             return false;
@@ -1616,7 +1595,7 @@ class App {
 
         const quoteFileKey = this._getCurrentDocKey();
         try {
-            const result = await window.electronAPI.saveFile(content, forceDialog);
+            const result = await window.electronAPI.saveFile(content, forceDialog, this.currentFilePath || null);
 
             if (result?.success) {
                 this.currentFilePath = result.filePath;
@@ -1629,6 +1608,7 @@ class App {
                 }
 
                 this._moveQuoteFileContext(quoteFileKey, result.fileName);
+                this.review?.refreshDocument();
                 this._updateSaveIndicator();
                 this._showToast(`已保存: ${result.fileName}`, 'success');
                 await this._loadFileTree();
@@ -1862,12 +1842,24 @@ class App {
     /**
      * 设置模式
      */
-    _setMode(mode) {
+    _setMode(mode, checked = false) {
+        if (mode === 'edit' && !this.isEditMode && this.review && !checked) {
+            const file = this.currentFilePath;
+            return this.review.beforeLeave().then(ok => {
+                if (!ok || file !== this.currentFilePath) return;
+                if (!this.review.canEditSource()) {
+                    this._showToast('请先处理待审修订或解决文件冲突，再切换源码', 'info');
+                    return;
+                }
+                this._setMode(mode, true);
+            });
+        }
         if (mode === 'edit' && !this.isEditMode) {
             // 切换前记录阅读视图的滚动进度
             const readScrollRatio = this.renderer.getScrollPercentage();
 
             this.isEditMode = true;
+            this.review?.refreshDocument();
             this._updateModeUI();
 
             // 保存当前的高亮信息
@@ -1964,6 +1956,7 @@ class App {
 
             // 恢复之前保存的高亮（临时的，在模式切换时保存的）
             this._restoreHighlights();
+            this.review?.refreshDocument();
 
             // 如果没有临时高亮，尝试从持久化存储加载
             setTimeout(() => {
@@ -2063,12 +2056,13 @@ class App {
         const content = this._getCurrentContent();
 
         try {
-            const result = await window.electronAPI.saveFile(content, false);
+            const result = await window.electronAPI.saveFile(content, false, targetFilePath || null);
 
             if (result?.success && this.currentFilePath === targetFilePath && this._getCurrentContent() === content) {
                 this.hasUnsavedChanges = false;
                 this.elements?.saveIndicator?.classList?.remove?.('saving');
                 this._updateSaveIndicator();
+                this.review?.refreshDocument();
                 this._showToast('已自动保存', 'success');
             }
         } catch (e) {
@@ -3039,6 +3033,7 @@ graph LR
      * 阅读模式：处理文字选择
      */
     _handleReadModeSelection() {
+        if (this.review?.activeEdit) return;
         const selection = window.getSelection();
         if (!selection || selection.rangeCount === 0) {
             return;
@@ -4964,13 +4959,14 @@ graph LR
     _initLiveReload() {
         if (!window.electronAPI?.onFileExternallyChanged) return;
 
-        window.electronAPI.onFileExternallyChanged(({ filePath, fileName, content }) => {
+        window.electronAPI.onFileExternallyChanged(async ({ filePath, fileName, content }) => {
             if (!this.currentFilePath) return;
             const currentNorm = this.currentFilePath.replace(/\\/g, '/').toLowerCase();
             const incomingNorm = String(filePath || '').replace(/\\/g, '/').toLowerCase();
             if (currentNorm !== incomingNorm) return;
 
-            const localContent = this.editor ? this.editor.getValue() : this.currentContent;
+            if (this.review && (!(await this.review.beforeLeave()) || this.currentFilePath !== filePath)) return;
+            const localContent = this._getCurrentContent();
             if (content === localContent) return;
 
             // 若当前有尚未保存的本地修改，不强行覆盖，仅做轻提示
@@ -5001,11 +4997,13 @@ graph LR
                 this.elements.saveIndicator?.classList.remove('saving');
                 this._updateSaveIndicator();
                 requestAnimationFrame(() => this.editor?.setScrollPercentage(editRatio));
+                this.review?.refreshDocument();
                 this._showToast('检测到外部更新，已自动刷新', 'info');
             } else {
                 const oldBlockFingerprints = this._captureRenderedBlockFingerprints();
                 const html = content.trim() ? this.parser.parse(content, docName) : ' ';
                 this.eventBus.emit(Events.CONTENT_PARSED, { html, outline });
+                this.review?.refreshDocument();
                 requestAnimationFrame(() => {
                     this.renderer.setScrollPercentage(readRatio);
                     this._updateReadingProgress();
@@ -6270,6 +6268,7 @@ graph LR
      * 打开其他文件前确认未保存修改（保存成功或明确丢弃方可继续）
      */
     async _confirmUnsavedChangesBeforeOpen() {
+        if (this.review && !(await this.review.beforeLeave())) return false;
         if (this._unsavedPromptPending) {
             return false;
         }
@@ -6330,9 +6329,7 @@ graph LR
      * 返回 true 表示可以关闭，false 表示取消关闭
      */
     async _handleWindowClose() {
-        if (this._reviewDialog) {
-            if (this._reviewDialog.dataset.busy || !window.confirm('退出修订并关闭窗口？')) return false;
-        }
+        if (this.review && !(await this.review.beforeLeave())) return false;
         // 1. 检查未保存的正文内容
         if (this._hasPendingUnsavedContent()) {
             this._clearAutoSave();

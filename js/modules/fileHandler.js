@@ -130,6 +130,13 @@ class FileHandler {
             return;
         }
 
+        // Desktop uses the same disk/inline-revision decoder as Open and Finder.
+        // The app confirms the previous document before binding the new path.
+        if (file.path && window.electronAPI?.readFile) {
+            this.eventBus.emit(Events.FILE_LOADED, { fileName: file.name, filePath: file.path });
+            return;
+        }
+
         // 设置加载状态
         this.state.set('ui.isLoading', true);
 

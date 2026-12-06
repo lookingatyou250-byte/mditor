@@ -16,9 +16,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     exportPdf: (defaultName) => ipcRenderer.invoke('export-pdf', defaultName),
 
     // 保存文件
-    saveFile: (content, forceDialog) => ipcRenderer.invoke('save-file', { content, forceDialog }),
-
-    applyMdReview: (filePath, base, content, saveAs = false) => ipcRenderer.invoke('apply-md-review', { filePath, base, content, saveAs }),
+    saveFile: (content, forceDialog, expectedPath) => ipcRenderer.invoke('save-file', { content, forceDialog, expectedPath }),
+    onReviewChanged: callback => { ipcRenderer.on('review-changed', (_event, data) => callback(data)); },
+    reviewLoad: (filePath, source) => ipcRenderer.invoke('review-load', filePath, source),
+    reviewSave: (filePath, token, oldSource, newSource, items) => ipcRenderer.invoke('review-save', filePath, token, oldSource, newSource, items),
 
     // 读取文件
     readFile: (filePath) => ipcRenderer.invoke('read-file', filePath),
