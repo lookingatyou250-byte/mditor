@@ -4,11 +4,50 @@ const fs = require('fs');
 const os = require('os');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { execFile } = require('child_process');
+const { randomUUID } = require('node:crypto');
 const fileTypes = require('./js/core/fileTypes');
 const review = require('./js/core/review-store');
 
+// Opt-in, isolated CDP smoke tests only. Refuse mismatched arguments rather
+// than opening a test document or taking a lock in the user's real profile.
+function configureHiddenQA() {
+    if (!process.argv.includes('--mditor-qa-hidden')) return false;
+    const value = name => app.commandLine.getSwitchValue(name);
+    const profile = value('user-data-dir'), port = Number(value('remote-debugging-port'));
+    if (!path.isAbsolute(profile) || value('remote-debugging-address') !== '127.0.0.1' ||
+        !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid isolated QA switches');
+    const temp = fs.realpathSync(os.tmpdir());
+    const parts = path.relative(os.tmpdir(), profile).split(path.sep);
+    const names = parts[0] === '..' ? path.relative(temp, profile).split(path.sep) : parts;
+    if (names.length < 2 || !/^mditor-qa-[\w-]{4,}$/.test(names[0]) || names.some(n => !/^[\w-]+$/.test(n))) {
+        throw new Error('Expected an isolated temporary QA profile');
+    }
+    let dir = temp;
+    for (const [index, name] of names.entries()) {
+        dir = path.join(dir, name);
+        if (index && !fs.existsSync(dir)) fs.mkdirSync(dir, { mode: 0o700 });
+        const stat = fs.lstatSync(dir);
+        if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid &&
+            (stat.uid !== process.getuid() || (!index && (stat.mode & 0o077))))) {
+            throw new Error('Unexpected QA profile location');
+        }
+    }
+    app.setPath('userData', dir);
+    app.setPath('sessionData', dir);
+    if (process.platform === 'darwin') app.dock.hide();
+    return true;
+}
+let hiddenQA;
+try { hiddenQA = configureHiddenQA(); } catch { app.exit(1); }
+const recordRecent = file => { if (!hiddenQA) app.addRecentDocument(file); };
+
+const reviewHistory = require('./js/core/review-history').createHistory(app.getPath('userData'));
+const reviewRequests = require('./js/core/review-requests').createRequests(app.getPath('temp'), sendToDsh);
+const { applyToBase } = require('./js/core/review-diff');
+
 function bindFile(state, file, content, diskHash) {
     if (!state) return;
+    if (state.filePath !== file) reviewRequests.close(state);
     state.filePath = file;
     state.logicalHash = review.isMarkdown(file) && typeof content === 'string' ? review.hash(content) : null;
     state.fileHash = diskHash || state.logicalHash;
@@ -26,12 +65,19 @@ function notifyReviewChange(senderId, file) {
     }
 }
 
-function reviewIPC(operation, event, file, ...args) {
+function reviewWindow(event, file) {
     const state = windowStates.get(event.sender.id);
+    if (!state || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) throw new Error('无效的文件窗口');
+    review.bound(state.filePath, file);
+    return state;
+}
+
+function reviewIPC(operation, event, file, ...args) {
     try {
-        if (!state || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) throw new Error('无效的文件窗口');
+        const state = reviewWindow(event, file);
         if (operation === 'save' && (!state.reviewToken || state.reviewToken !== args[0])) throw new Error('修订版本已过期，请重新打开文件。');
-        const result = review[operation](state.filePath, file, ...args);
+        const result = operation === 'load' ? review.load(state.filePath, file, args[0])
+            : review.save(state.filePath, file, args[0], args[1], args[2], args[3], reviewHistory.snapshot);
         state.reviewToken = result.token;
         const source = operation === 'load' ? args[0] : args[2];
         state.logicalHash = review.hash(source);
@@ -48,6 +94,58 @@ function reviewIPC(operation, event, file, ...args) {
 }
 ipcMain.handle('review-load', (event, ...args) => reviewIPC('load', event, ...args));
 ipcMain.handle('review-save', (event, ...args) => reviewIPC('save', event, ...args));
+
+function historyIPC(operation, event, file, id) {
+    try {
+        reviewWindow(event, file);
+        if (operation === 'list') return { ok: true, versions: reviewHistory.list(file) };
+        if (operation === 'read') return { ok: true, ...reviewHistory.read(file, id) };
+        reviewHistory.clear(file);
+        return { ok: true };
+    } catch {
+        return { ok: false, ...(operation === 'list' ? { versions: [] } : {}),
+            error: operation === 'clear' ? '未能清空当前文档的本地版本。' : '本地版本不可用，请检查当前文档。' };
+    }
+}
+ipcMain.handle('review-versions', (event, file) => historyIPC('list', event, file));
+ipcMain.handle('review-version', (event, file, id) => historyIPC('read', event, file, id));
+ipcMain.handle('review-clear-versions', (event, file) => historyIPC('clear', event, file));
+
+ipcMain.handle('review-compare-file', async (event, file, dropped) => {
+    try {
+        const state = reviewWindow(event, file);
+        const win = BrowserWindow.fromWebContents(event.sender);
+        if (!win || win.isDestroyed()) return { ok: false, error: '窗口不可用。' };
+        let other = dropped;
+        if (other === undefined) {
+            const result = await dialog.showOpenDialog(win, {
+                title: '选择另一份 Markdown 稿件', properties: ['openFile'],
+                filters: [{ name: 'Markdown', extensions: [...fileTypes.MARKDOWN_EXTS].map(ext => ext.slice(1)) }]
+            });
+            if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+            if (win.isDestroyed() || reviewWindow(event, file) !== state) return { ok: false, error: '当前文档已切换。' };
+            other = result.filePaths[0];
+        }
+        if (!review.isMarkdown(other) || path.resolve(other) === path.resolve(file)) return { ok: false, error: '请选择另一份 Markdown 稿件。' };
+        const { base, items } = review.readForComparison(other);
+        return { ok: true, current: applyToBase(base, items), fileName: path.basename(other) };
+    } catch {
+        return { ok: false, error: '无法比较，请检查当前文档和所选稿件是否为有效的 Markdown 文件。' };
+    }
+});
+
+async function requestIPC(operation, event, file, value, instruction) {
+    try {
+        const state = reviewWindow(event, file);
+        return await reviewRequests[operation](state, path.resolve(file), value, instruction);
+    } catch {
+        return { ok: false, error: '无法处理此 AI 请求，请检查当前文档。' };
+    }
+}
+ipcMain.handle('review-ask', (event, file, selection, instruction) => requestIPC('ask', event, file, selection, instruction));
+ipcMain.handle('review-reply', (event, file, id) => requestIPC('reply', event, file, id));
+ipcMain.handle('review-cancel', (event, file, id) => requestIPC('cancel', event, file, id));
+app.on('will-quit', () => reviewRequests.close());
 
 const MAX_TEXT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB 防卡死保护
 
@@ -272,6 +370,7 @@ function openFileInApp(filePath) {
         if (win.isDestroyed()) continue;
         const state = windowStates.get(win.webContents.id);
         if (state && state.filePath === normalized) {
+            if (hiddenQA) return;
             if (win.isMinimized()) win.restore();
             win.focus();
             return;
@@ -355,7 +454,7 @@ function createWindow(filePathToOpen = null) {
     win.loadFile('index.html');
 
     win.once('ready-to-show', () => {
-        win.show();
+        if (!hiddenQA) win.show();
     });
 
     // 保存 ID 用于清理（因为 closed 事件时 webContents 已销毁）
@@ -379,7 +478,9 @@ function createWindow(filePathToOpen = null) {
 
     // 窗口关闭时清理状态和文件监听
     win.on('closed', () => {
-        clearWindowWatcher(windowStates.get(webContentsId));
+        const state = windowStates.get(webContentsId);
+        if (state) reviewRequests.close(state);
+        clearWindowWatcher(state);
         windowStates.delete(webContentsId);
     });
 
@@ -419,7 +520,7 @@ ipcMain.handle('get-initial-file', async (event) => {
             return { error: readRes.error };
         }
         bindFile(state, target, readRes.content, readRes.diskHash);
-        app.addRecentDocument(state.filePath);
+        recordRecent(state.filePath);
         watchWindowFile(win, state.filePath);
         return {
             content: readRes.content,
@@ -452,7 +553,7 @@ ipcMain.handle('open-file-dialog', async (event) => {
         }
         const state = windowStates.get(event.sender.id);
         bindFile(state, filePath, readRes.content, readRes.diskHash);
-        app.addRecentDocument(filePath);
+        recordRecent(filePath);
         watchWindowFile(win, filePath);
         return {
             content: readRes.content,
@@ -624,7 +725,7 @@ ipcMain.handle('save-file', async (event, { content, forceDialog, expectedPath }
             bindFile(state, result.filePath, content);
         }
         state.lastSelfWriteTime = Date.now();
-        app.addRecentDocument(result.filePath);
+        recordRecent(result.filePath);
         watchWindowFile(win, result.filePath);
         return { success: true, filePath: result.filePath, fileName: path.basename(result.filePath) };
     } catch (e) {
@@ -642,7 +743,7 @@ ipcMain.handle('set-current-file', async (event, filePath) => {
         const readRes = readTextFileSafe(filePath);
         if (!readRes.ok) return false;
         bindFile(state, path.normalize(filePath), readRes.content, readRes.diskHash);
-        app.addRecentDocument(state.filePath);
+        recordRecent(state.filePath);
         watchWindowFile(win, state.filePath);
         return true;
     }
@@ -747,7 +848,7 @@ ipcMain.handle('open-local-link', async (event, { href, baseDir, openInNewWindow
             return { ok: false, error: readRes.error };
         }
         bindFile(state, resolvedPath, readRes.content, readRes.diskHash);
-        app.addRecentDocument(resolvedPath);
+        recordRecent(resolvedPath);
         watchWindowFile(win, resolvedPath);
         return {
             ok: true,
@@ -814,8 +915,17 @@ ipcMain.handle('reveal-ai-bridge-plugin', async () => {
     return { success: true, dir };
 });
 
-// 一键发送到本机 AI（默认 DeepSeek Harness：原子投递 + 剪贴板兜底 + 唤起窗口）
-ipcMain.handle('send-to-dsh', async (_event, payload) => {
+// 一键发送到本机 AI；只有旧版普通引用使用剪贴板兜底，修订选区仅投递草稿。
+ipcMain.handle('send-to-dsh', (_event, payload) => sendToDsh(payload));
+
+function withdrawDraft(file, checksum, size) {
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (info?.isFile() && info.nlink === 1 && info.size === size && review.hash(fs.readFileSync(file)) === checksum) {
+        fs.unlinkSync(file);
+    }
+}
+
+async function sendToDsh(payload, { id = `mditor-${Date.now()}-${randomUUID()}`, copy = true, onQueued } = {}) {
     const prompt = String(payload?.prompt || '').trim();
     if (!prompt) {
         return { success: false, error: '内容为空' };
@@ -823,15 +933,15 @@ ipcMain.handle('send-to-dsh', async (_event, payload) => {
 
     const filePath = payload?.filePath || null;
     const cwd = payload?.cwd || (filePath ? path.dirname(filePath) : null);
-    const id = `mditor-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     try {
-        // 1. 同步写入剪贴板作为可靠兜底
-        clipboard.writeText(prompt);
+        if (copy && !hiddenQA) clipboard.writeText(prompt);
 
         // 2. 原子写入 ~/.mditor/dsh-inbox/*.json，由 DSH mditor-bridge 插件即时消费并填入新对话草稿
-        const inboxDir = path.join(os.homedir(), '.mditor', 'dsh-inbox');
-        fs.mkdirSync(inboxDir, { recursive: true });
+        const inboxDir = hiddenQA ? path.join(app.getPath('userData'), 'dsh-inbox')
+            : path.join(os.homedir(), '.mditor', 'dsh-inbox');
+        fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+        if (!fs.lstatSync(inboxDir).isDirectory()) throw new Error('草稿目录不可用。');
         const tmpFile = path.join(inboxDir, `${id}.tmp`);
         const jsonFile = path.join(inboxDir, `${id}.json`);
         const data = {
@@ -841,8 +951,20 @@ ipcMain.handle('send-to-dsh', async (_event, payload) => {
             cwd,
             createdAt: Date.now()
         };
-        fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf-8');
-        fs.renameSync(tmpFile, jsonFile);
+        const raw = JSON.stringify(data, null, 2);
+        const fd = fs.openSync(tmpFile, 'wx', 0o600);
+        try {
+            try { fs.writeFileSync(fd, raw, 'utf8'); } finally { fs.closeSync(fd); }
+            fs.renameSync(tmpFile, jsonFile);
+        } catch (error) {
+            try { fs.unlinkSync(tmpFile); } catch { /* already moved */ }
+            throw error;
+        }
+        if (onQueued) {
+            const checksum = review.hash(raw), size = Buffer.byteLength(raw);
+            onQueued(() => withdrawDraft(jsonFile, checksum, size));
+        }
+        if (hiddenQA) return { success: true, id, opened: false };
 
         // 3. 通过 dsh://open 唤起本机 DeepSeek Harness 窗口（macOS / Windows 原生支持）
         let opened = false;
@@ -862,7 +984,7 @@ ipcMain.handle('send-to-dsh', async (_event, payload) => {
     } catch (e) {
         return { success: false, error: e.message };
     }
-});
+}
 
 // 读取目录结构（用于文件树）
 ipcMain.handle('read-directory', async (event, dirPath) => {
@@ -909,6 +1031,7 @@ ipcMain.handle('rename-file', async (event, { oldPath, newName }) => {
         // 更新窗口状态与文件监听
         const win = BrowserWindow.fromWebContents(event.sender);
         state.lastSelfWriteTime = Date.now();
+        reviewRequests.close(state);
         state.filePath = newPath;
         state.reviewToken = null;
         if (review.isMarkdown(newPath) && !review.isMarkdown(oldPath)) state.fileHash = review.hash(fs.readFileSync(newPath));
@@ -938,7 +1061,7 @@ ipcMain.handle('read-file', async (event, filePath) => {
     }
     const state = windowStates.get(event.sender.id);
     bindFile(state, filePath, readRes.content, readRes.diskHash);
-    app.addRecentDocument(filePath);
+    recordRecent(filePath);
     watchWindowFile(win, filePath);
     return {
         content: readRes.content,

@@ -925,7 +925,7 @@ class App {
      */
     _bindKeyboardShortcuts() {
         document.addEventListener('keydown', (e) => {
-            if (e.isComposing || e.keyCode === 229 || this.review?.activeEdit?.composing) return;
+            if (e.isComposing || e.keyCode === 229 || this.review?.activeEdit?.composing || this.review?.tools?.dialog.open) return;
             const mod = e.metaKey || e.ctrlKey;
             const keyLower = e.key.toLowerCase();
 
@@ -1035,6 +1035,7 @@ class App {
             }
 
             // Mod+[ / Alt+Left 返回上一篇文档
+            if (this.review?.editing && e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
             if ((mod && e.key === '[') || (e.altKey && e.key === 'ArrowLeft')) {
                 if (this._navIndex > 0) {
                     e.preventDefault();
@@ -1212,7 +1213,7 @@ class App {
 
         // 严格保证阅读区与编辑区互斥显示（杜绝同时出现左右两栏和双滚动条）
         const isEmptyDoc = !content || !content.trim();
-        if (!isEmptyDoc) {
+        if (!isEmptyDoc || this.review) {
             this.isEditMode = false;
             if (this.elements.editorContainer) {
                 this.elements.editorContainer.style.display = 'none';
@@ -1273,10 +1274,20 @@ class App {
 
         this._showToast(`已加载: ${fileName}`, 'success');
 
-        this.review?.refreshDocument(true);
+        const reviewReady = this.review?.refreshDocument(true);
 
         // 空白文件自动进入编辑模式（并确保阅读区彻底隐藏）
         if (isEmptyDoc) {
+            // An empty logical base can still contain a whole document of
+            // tracked insertions. Do not hide them or switch to raw source.
+            if (reviewReady) {
+                const path = this.currentFilePath;
+                reviewReady.then(() => {
+                    if (path === this.currentFilePath && !this.currentContent && !this.review.items.length &&
+                        !this.review.conflict && !this.review.editing && !this.isEditMode) this._setMode('edit');
+                });
+                return;
+            }
             if (this.elements.content) {
                 this.elements.content.style.display = 'none';
             }
@@ -6121,7 +6132,7 @@ graph LR
         searchBar.style.display = 'flex';
 
         // 若有选中文本则自动填入搜索框
-        const selected = window.getSelection()?.toString()?.trim();
+        const selected = (this.review?.editing ? this.review.editor?.getSelection()?.text : window.getSelection()?.toString())?.trim();
         if (selected && selected.length <= 80 && !selected.includes('\n')) {
             searchInput.value = selected;
         }

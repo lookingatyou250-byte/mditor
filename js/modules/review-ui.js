@@ -30,7 +30,7 @@
         return el;
     };
 
-    const escapeHtml = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const escapeHtml = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
     // Wrap deleted/inserted text into inline <del>/<ins> tags safe for Marked + DOMPurify,
     // splitting across line breaks so multi-line revisions stay valid inside lists & paragraphs.
@@ -85,11 +85,10 @@
             this.epoch = 0;
             this.changeSeq = 0;
 
-            // Read-only undo/redo stack (when CodeMirror review editor isn't mounted)
-            this.roUndo = [];
-            this.roRedo = [];
+            this.showOriginal = false;
+            this.resumeEditing = false;
 
-            this.editor = null;    // MditorReviewEditor instance when editing === true
+            this.editor = null;    // One history per open document, retained while reading.
             this.selected = null;
             this.anchor = null;
             this.hoveredId = null;
@@ -101,6 +100,8 @@
             this.unlocated = 0;
 
             this._buildControls();
+            this.tools = new window.ReviewTools(this);
+            window.ReviewCopy.install(this);
             this._bindEvents();
             this._sync();
         }
@@ -133,7 +134,7 @@
 
             const header = node('div', 'rv-header');
             const titleWrap = node('div', 'rv-header-title');
-            titleWrap.append(node('strong', '', '修订审阅'), this.count = node('span', 'rv-count'));
+            titleWrap.append(node('strong', '', '修订'), this.count = node('span', 'rv-count'));
             this.saveBadge = node('span', 'rv-save-badge', '');
             header.append(titleWrap, this.saveBadge);
 
@@ -154,9 +155,10 @@
 
             this.panel.append(
                 header,
-                row('rv-row-mode',
-                    ['edit-mode', '进入修订', () => this.setEditing(!this.editing), 'rv-action'],
-                    ['preview', '预览定稿', () => this._togglePreviewClean(), 'rv-action']
+                row('rv-row-mode rv-view-switch',
+                    ['markup', '痕迹', () => this.setDisplay('markup')],
+                    ['preview', '最新稿', () => this.setDisplay('latest')],
+                    ['original', '原稿', () => this.setDisplay('original')]
                 ),
                 row('rv-row-step',
                     ['prev', '‹', () => this._step(-1), 'rv-action rv-icon-btn'],
@@ -167,6 +169,15 @@
                     ['accept-all', '✓ 全部接受', () => this._resolve('accept'), 'rv-action rv-btn-accept'],
                     ['reject-all', '× 全部拒绝', () => this._resolve('reject'), 'rv-action rv-btn-reject']
                 ),
+                row('rv-row-tools',
+                    ['edit-mode', '进入修订', () => this.setEditing(!this.editing)],
+                    ['compare', '比较两稿', () => this.tools.compare()],
+                    ['versions', '历史版本', () => this.tools.versions()]
+                ),
+                row('rv-row-tools',
+                    ['copy-latest', '复制正文', () => this.tools.copy(false)],
+                    ['copy-marked', '复制带痕迹稿', () => this.tools.copy(true)]
+                ),
                 this.note,
                 row('rv-row-history',
                     ['undo', `↶ 撤销 (${modKey})`, () => this._history(false)],
@@ -174,6 +185,10 @@
                 )
             );
             this.buttons.prev.title = '上一处修订';
+            this.buttons.preview.title = '仅显示最新措辞，不接受修订';
+            this.buttons.original.title = '只读查看当前修订前的正文';
+            this.buttons['copy-latest'].title = '复制全文，不包含已删措辞和 Markdown 标记';
+            this.buttons['copy-marked'].title = '复制带 <del> 和 <ins> 的 Markdown 全文';
             this.buttons['step-next'].title = '下一处修订';
 
             // 3. Single-revision comparison card
@@ -264,7 +279,7 @@
             });
 
             this.root?.addEventListener('mouseover', e => {
-                if (this.editing || this._locked()) return;
+                if (this.editing || this._locked() || e.buttons || !window.getSelection()?.isCollapsed) return;
                 const mark = e.target.closest?.('[data-rv-id]');
                 if (!mark || !this.root.contains(mark)) return;
                 if (!this.card.hidden && this.selected === mark.dataset.rvId) return;
@@ -287,7 +302,7 @@
 
             // Global shortcuts: ⌥⌘R toggle, Esc close surfaces, and Cmd+Z / Cmd+Shift+Z recovery everywhere!
             document.addEventListener('keydown', e => {
-                if (e.isComposing || e.keyCode === 229 || this.editor?.isComposing()) return;
+                if (e.isComposing || e.keyCode === 229 || this.editor?.isComposing() || this.tools.dialog.open) return;
 
                 if (e.key === 'Escape') {
                     if (!this.card.hidden) {
@@ -319,16 +334,16 @@
                 // Unified Undo / Redo (Cmd+Z / Ctrl+Z / Cmd+Shift+Z / Ctrl+Y)
                 // Inside #review-canvas, CodeMirror's native historyKeymap handles it directly.
                 // Outside #review-canvas (e.g. right after clicking ✓/× on a hover pill, panel, or read-only mode),
-                // route Cmd+Z cleanly to the review editor or read-only history stack!
+                // Use the same document history when the review editor is hidden.
                 if ((e.metaKey || e.ctrlKey) && !e.altKey && ['z', 'y'].includes(e.key.toLowerCase())) {
                     if (this.app.isEditMode) return;
                     const inInput = e.target?.matches?.('input, textarea') && !this.canvas?.contains(e.target);
                     if (inInput) return;
-                    if (this.editing && this.canvas?.contains(e.target)) return; // CM6 native keymap handles directly!
+                    if (this.editing && this.canvas?.contains(e.target) && !(isMac && e.ctrlKey)) return;
                     const isRedo = e.shiftKey || e.key.toLowerCase() === 'y';
-                    if ((this.editing && (isRedo ? this.editor?.canRedo() : this.editor?.canUndo())) ||
-                        (!this.editing && (isRedo ? this.roRedo.length : this.roUndo.length))) {
+                    if (isRedo ? this.editor?.canRedo() : this.editor?.canUndo()) {
                         e.preventDefault();
+                        e.stopImmediatePropagation();
                         this._history(isRedo);
                     }
                 }
@@ -359,9 +374,11 @@
             return !(this.items.length || this.dirty || this.editor?.isComposing() || this.load || this.conflict || this.write);
         }
 
-        async setEditing(nextEditing) {
+        async setEditing(nextEditing, switchingView = false) {
             if (this.conflict) return this._reload();
             if (nextEditing === this.editing) return;
+            if (!switchingView) this.resumeEditing = false;
+            if (this.app.searchVisible) this.app._closeSearch();
             if (nextEditing) {
                 if (this._locked() || this.load) return;
                 if (!window.MditorReviewEditor || !this.canvas) {
@@ -370,6 +387,7 @@
                 }
                 const ratio = this.app.renderer?.getScrollPercentage?.() || 0;
                 this.editing = true;
+                this.showOriginal = false;
                 this.previewClean = false;
                 this.app._hideHighlightTrigger?.();
                 this.app._hideHighlightPicker?.();
@@ -378,10 +396,16 @@
 
                 if (this.root) this.root.style.display = 'none';
                 this.canvas.style.display = 'block';
-                this._mountEditor();
+                if (!this.editor) this._mountEditor();
+                else {
+                    this.editor.setPreviewClean(false);
+                    this.editor.view.requestMeasure();
+                }
+                const ed = this.editor;
                 requestAnimationFrame(() => {
-                    this.editor?.setScrollPercentage(ratio);
-                    this.editor?.focus();
+                    if (ed !== this.editor || !this.editing) return;
+                    ed.setScrollPercentage(ratio);
+                    if (!this.tools.dialog.open && !this.app.settingsVisible) ed.focus();
                 });
                 this._sync();
             } else {
@@ -391,12 +415,12 @@
                 this.stepReview = false;
                 this._hideCard();
                 this._hideHoverPill();
-                this._unmountEditor();
+                this.editor?.view?.contentDOM.blur();
                 if (this.canvas) this.canvas.style.display = 'none';
                 if (this.root && !this.app.isEditMode) this.root.style.display = 'block';
                 this._renderReadOnly();
                 requestAnimationFrame(() => {
-                    if (this.root) {
+                    if (this.root && !this.editing && !this.app.isEditMode) {
                         const max = this.root.scrollHeight - this.root.clientHeight;
                         this.root.scrollTop = max > 0 ? max * ratio : 0;
                     }
@@ -416,10 +440,10 @@
                     this.items = items;
                     this.dirty = true;
                     this.changeSeq++;
-                    this.app._updateWordCount?.(current);
                     clearTimeout(this.outlineTimer);
                     this.outlineTimer = setTimeout(() => {
                         if (!this.editing || this.path !== this.app.currentFilePath) return;
+                        this.app._updateWordCount?.(this.currentDoc);
                         const docName = this.app.elements?.fileName?.textContent || this.path;
                         const outline = this.app.parser?.extractOutline?.(this.currentDoc, docName);
                         if (outline) this.app.eventBus.emit('outline:updated', outline);
@@ -456,6 +480,7 @@
         }
 
         _unmountEditor() {
+            clearTimeout(this.outlineTimer);
             if (this.editor) {
                 this.editor.destroy();
                 this.editor = null;
@@ -463,28 +488,38 @@
             if (this.canvas) this.canvas.innerHTML = '';
         }
 
-        _togglePreviewClean() {
-            this.previewClean = !this.previewClean;
-            if (this.editing && this.editor) {
-                this.editor.setPreviewClean(this.previewClean);
-            } else {
-                this._renderReadOnly();
+        async setDisplay(mode) {
+            if (this._locked() || this.editor?.isComposing()) return;
+            this._hideCard(); this._hideHoverPill(); this.stepReview = false;
+            if (mode === 'original' && this.editing) {
+                this.resumeEditing = true;
+                await this.setEditing(false, true);
+                if (this.editing) { this.resumeEditing = false; return; }
+            } else if (mode !== 'original' && this.resumeEditing) {
+                await this.setEditing(true, true);
+                this.resumeEditing = false;
             }
+            this.showOriginal = mode === 'original';
+            this.previewClean = mode === 'latest';
+            if (this.editing) this.editor.setPreviewClean(this.previewClean);
+            else this._renderReadOnly();
             this._sync();
         }
 
         _renderReadOnly() {
             if (this.editing || !this.root || this.app.isEditMode || !this.path) return;
             const docName = this.app.elements?.fileName?.textContent || this.path;
-            const md = buildReadOnlyMarkdown(this.source, this.items, this.previewClean);
-            const html = this.app.parser.parse(md, docName);
-            const outline = this.app.parser.extractOutline(this.previewClean ? md : this.source, docName);
+            if (this.app.searchVisible) this.app._closeSearch();
+            const md = this.showOriginal ? this.source : buildReadOnlyMarkdown(this.source, this.items, this.previewClean);
+            const html = md.trim() ? this.app.parser.parse(md, docName) : ' ';
+            const outline = this.app.parser.extractOutline(this.showOriginal ? this.source : this.currentDoc, docName);
+            this.app._updateWordCount?.(this.showOriginal ? this.source : this.currentDoc);
             this.app.eventBus.emit('content:parsed', { html, outline });
             this.app.eventBus.emit('outline:updated', outline);
         }
 
         _showHoverPill(id, anchor) {
-            if (!id || !anchor) return;
+            if (!id || !anchor || !this.items.some(it => it.id === id) || this.tools.dialog.open || this.showOriginal) return;
             this.hoveredId = id;
             this.hoverAcceptBtn.disabled = Boolean(this.write);
             this.hoverRejectBtn.disabled = Boolean(this.write);
@@ -520,7 +555,12 @@
                 this._sync();
                 return true;
             }
-            if (this.editor?.isComposing()) return false;
+            if (this.editor?.isComposing()) {
+                // A canceled composition generates no document change. Retry the
+                // preceding committed edit even if no more keystrokes follow.
+                this.timer = setTimeout(() => this._flush(), SAVE_DELAY);
+                return false;
+            }
             if (!this.path || this.conflict || this.app.hasUnsavedChanges || this.app.isEditMode || this.token == null) {
                 return false;
             }
@@ -583,21 +623,19 @@
             }
 
             const seq = ++this.epoch;
-            if (changed || opened) {
+            if (changed || opened || this.app.isEditMode) {
                 clearTimeout(this.timer);
+                this.tools.reset();
                 this._hideCard();
                 this._hideHoverPill();
-                if (this.editing) {
-                    this._unmountEditor();
-                    this.editing = false;
-                }
+                this._unmountEditor();
+                this.editing = false;
                 if (this.canvas) this.canvas.style.display = 'none';
                 if (this.root && !this.app.isEditMode) this.root.style.display = 'block';
                 this.audit = false;
                 this.stepReview = false;
                 this.previewClean = false;
-                this.roUndo = [];
-                this.roRedo = [];
+                this.showOriginal = this.resumeEditing = false;
                 this.items = [];
                 this.savedItems = [];
                 this.dirty = false;
@@ -615,11 +653,20 @@
                 return Promise.resolve();
             }
 
+            const priorToken = this.token, priorCount = this.items.length, startSeq = this.changeSeq;
             const run = Promise.resolve()
                 .then(() => window.electronAPI.reviewLoad(path, source))
                 .then(res => {
                     if (seq !== this.epoch) return;
                     if (!res?.ok) throw new Error(res?.error || '修订读取失败');
+                    if (startSeq !== this.changeSeq || this.editor?.isComposing()) {
+                        if (priorToken !== res.token) throw new Error('文件在输入时被其他窗口修改，已保留当前文字。');
+                        return;
+                    }
+                    if (priorToken && res.token !== priorToken) {
+                        this.tools.reset();
+                        this._unmountEditor();
+                    }
                     this.token = res.token;
                     this.conflict = '';
                     this.source = source;
@@ -627,9 +674,9 @@
                     this.items = window.ReviewDiff.hydrateCurrentOffsets(source, res.items || []);
                     this.savedItems = res.items || [];
                     this.currentDoc = window.ReviewDiff.applyToBase(source, this.items);
-                    if (this.editing && this.editor) {
-                        this.editor.reset(this.source, this.currentDoc, this.items);
-                    } else if (this.items.length > 0) {
+                    if (this.editing && !this.editor) {
+                        this._mountEditor();
+                    } else if (!this.editing && (this.items.length > 0 || priorCount)) {
                         this._renderReadOnly();
                     }
                 })
@@ -674,6 +721,9 @@
 
         _step(delta) {
             if (!this.items.length || this._locked()) return;
+            if (this.previewClean || this.showOriginal) return this.setDisplay('markup').then(() => {
+                if (!this.previewClean && !this.showOriginal) { this.stepReview = true; this._step(delta); }
+            });
             const cur = this.items.findIndex(x => x.id === this.selected);
             const nextIdx = cur < 0
                 ? (delta > 0 ? 0 : this.items.length - 1)
@@ -749,60 +799,32 @@
         }
 
         async _resolve(action, single) {
-            if (this._locked() || this.editor?.isComposing()) return false;
+            if (this._locked() || this.showOriginal || this.editor?.isComposing()) return false;
             const ids = single == null ? this.items.map(i => i.id) : [single];
-            if (!ids.length) return false;
-            if (single == null && !window.confirm(`确定${action === 'accept' ? '接受' : '拒绝'}全部 ${ids.length} 处修订？可随时按 ${isMac ? '⌘Z' : 'Ctrl+Z'} 撤销。`)) {
-                return false;
-            }
-
+            if (!ids.length || (single != null && !this.items.some(it => it.id === single))) return false;
+            if (single == null && !window.confirm(`确定${action === 'accept' ? '接受' : '拒绝'}全部 ${ids.length} 处修订？可按 ${isMac ? '⌘Z' : 'Ctrl+Z'} 撤销。`)) return false;
             const guided = this.stepReview && single != null;
             const pos = this.items.findIndex(it => it.id === single);
-            const path = this.path;
-
-            if (this.editing && this.editor) {
-                // Live editing: dispatch ONE atomic, Cmd+Z undoable CodeMirror transaction!
-                this._hideCard();
-                this.editor.applyDecision(ids, action);
-                await this._flush();
-                if (guided && path === this.path && this.items.length) {
-                    const next = this.items[pos % this.items.length];
-                    const anchor = this.editor.scrollToRevision(next.id);
-                    this._openCard(next, anchor || this.auditButton);
-                    this.cardAcceptBtn.focus();
-                } else if (!this.items.length) {
-                    this.stepReview = false;
-                    this._notify('当前文档的改动已全部处理。');
-                }
-                return true;
-            }
-
-            // Read-only view: compute decision, push to roUndo, persist, and re-render #content
-            const snapshot = { base: this.source, current: this.currentDoc, items: this.items };
-            const res = window.ReviewDiff.applyDecision(this.source, this.currentDoc, this.items, ids, action);
+            const epoch = this.epoch;
+            // Capture the complete pre-decision state for version history, even just
+            // after the last keystroke. The writer serializes consecutive decisions.
+            const startingSeq = this.changeSeq;
+            if (this.dirty && !this.write && !await this._flush()) return false;
+            if (startingSeq !== this.changeSeq) return false;
+            if (this.epoch !== epoch || this._locked() || this.editor?.isComposing()) return false;
+            if (!this.editor) this._mountEditor();
             this._hideCard();
-
-            this.roUndo.push(snapshot);
-            if (this.roUndo.length > 50) this.roUndo.shift();
-            this.roRedo = [];
-
-            this.source = res.base;
-            this.currentDoc = res.current;
-            this.items = res.items;
-            this.dirty = true;
-            this.changeSeq++;
-
-            const ok = await this._flush();
-            if (!ok) return false;
-
-            this._renderReadOnly();
-            this.app._updateWordCount?.(this.currentDoc);
+            this.editor.applyDecision(ids, action);
+            const seq = this.changeSeq;
+            if (!await this._flush() || epoch !== this.epoch) return false;
+            if (!this.editing) this._renderReadOnly();
             this._sync();
-
-            if (guided && path === this.path && this.items.length) {
+            if (seq !== this.changeSeq) return true;
+            if (guided && this.items.length) {
                 const next = this.items[pos % this.items.length];
-                const anchor = this.root?.querySelector(`[data-rv-id="${CSS.escape(next.id)}"]`);
-                anchor?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                const anchor = this.editing ? this.editor.scrollToRevision(next.id) :
+                    this.root?.querySelector(`[data-rv-id="${CSS.escape(next.id)}"]`);
+                if (!this.editing) anchor?.scrollIntoView({block:'center'});
                 this._openCard(next, anchor || this.auditButton);
                 this.cardAcceptBtn.focus();
             } else if (!this.items.length) {
@@ -813,38 +835,15 @@
         }
 
         async _history(isRedo) {
-            if (this._locked() || this.editor?.isComposing()) return;
-            if (this.editing && this.editor) {
-                const changed = isRedo ? this.editor.redo() : this.editor.undo();
-                if (changed) {
-                    this._hideCard();
-                    this._sync();
-                }
-                return;
-            }
-
-            // Read-only undo / redo
-            const srcStack = isRedo ? this.roRedo : this.roUndo;
-            const dstStack = isRedo ? this.roUndo : this.roRedo;
-            if (!srcStack.length || this.write) return;
-
-            const currentSnap = { base: this.source, current: this.currentDoc, items: this.items };
-            const target = srcStack.pop();
-            dstStack.push(currentSnap);
-
+            if (this._locked() || !this.editor || this.editor.isComposing()) return;
+            if (this.showOriginal) await this.setDisplay('markup');
+            if (!this.editor || this._locked()) return;
+            const changed = isRedo ? this.editor.redo() : this.editor.undo();
+            if (!changed) return;
             this._hideCard();
-            this.source = target.base;
-            this.currentDoc = target.current;
-            this.items = target.items;
-            this.dirty = true;
-            this.changeSeq++;
-
-            const ok = await this._flush();
-            if (ok) {
-                this._renderReadOnly();
-                this.app._updateWordCount?.(this.currentDoc);
-                this._sync();
-            }
+            if (!this.editing) this._renderReadOnly();
+            this._sync();
+            await this._flush();
         }
 
         _persist(oldBase, newBase, items, commit) {
@@ -895,21 +894,22 @@
                 this.toggle.hidden = hidden;
                 this.toggle.disabled = !this.conflict && (this._locked() || Boolean(this.load));
                 this.toggle.textContent = this.editing ? '开' : '关';
-                this.toggle.title = this.conflict || (this.editing ? '退出修订编辑（保留痕迹）' : '在阅读页开启 Word 级原位修订');
+                this.toggle.title = this.conflict || (this.editing ? '退出修订编辑（保留痕迹）' : '在阅读页记录修改痕迹');
                 this.toggle.setAttribute('aria-checked', String(this.editing));
                 this.toggle.classList.toggle('rv-on', this.editing);
             }
             const setting = document.getElementById('review-setting');
             if (setting) setting.hidden = hidden;
 
-            this.auditButton.hidden = hidden || !(this.editing || n || this.conflict);
+            this.auditButton.hidden = hidden || !(this.editing || n || this.conflict || this.audit || this.showOriginal || this.editor?.canUndo() || this.editor?.canRedo());
+            this.tools.sync();
             this.auditButton.disabled = !this.conflict && Boolean(this.load);
             this.auditButton.classList.toggle('rv-editing-active', this.editing && !this.conflict);
             this.auditButton.textContent = this.conflict ? '重新检查' : this.audit ? '收起审阅' : `看改动 ${n}`;
             this.auditButton.dataset.count = n ? String(n) : '';
             this.auditButton.setAttribute('aria-label', `${this.editing ? '修订中 · ' : ''}${n} 处改动`);
             this.auditButton.title = this.editing
-                ? `修订已开启（${n} 处改动 · ⌥⌘R 开关）· 点击打开审阅面板`
+                ? `记录修改痕迹 · ${n} 处改动 · ${isMac ? '⌥⌘R' : 'Ctrl+Alt+R'} 开关`
                 : `${n} 处修订 · 点击展开逐条/批量审阅`;
             this.auditButton.setAttribute('aria-expanded', String(this.audit));
 
@@ -925,26 +925,21 @@
                 this.buttons['edit-mode'].textContent = this.editing ? '退出修订' : '进入修订';
                 this.buttons['edit-mode'].setAttribute('aria-pressed', String(this.editing));
             }
-            if (this.buttons.preview) {
-                this.buttons.preview.textContent = this.previewClean ? '显示痕迹' : '预览定稿';
-                this.buttons.preview.setAttribute('aria-pressed', String(this.previewClean));
-            }
-
-            this.note.textContent = this.conflict || (this.editing
-                ? `直接改字、删除、按 ${isMac ? '⌘Z' : 'Ctrl+Z'} 恢复；增删痕迹自动保存在当前 Markdown 中。`
-                : '修订保存在当前 Markdown 中；可逐条或全部取舍，也可一直保留。');
-
-            const canUndo = this.editing ? Boolean(this.editor?.canUndo()) : this.roUndo.length > 0;
-            const canRedo = this.editing ? Boolean(this.editor?.canRedo()) : this.roRedo.length > 0;
-
+            const mode = this.showOriginal ? 'original' : this.previewClean ? 'preview' : 'markup';
+            this.auditButton.dataset.view = this.showOriginal ? '原稿' : this.previewClean ? '最新稿' : '';
+            this.note.textContent = this.conflict || (this.showOriginal ? '原稿只读，切回「痕迹」继续修改。' :
+                this.previewClean ? '只隐藏痕迹，不接受改动。' : this.editing ? '自动记录修改。可保留全部痕迹，不必定稿。' : '选中修改痕迹，可逐处接受或拒绝。');
             for (const [key, b] of Object.entries(this.buttons)) {
-                if (key === 'edit-mode') b.disabled = !this.conflict && (this._locked() || Boolean(this.load));
-                else if (key === 'preview') b.disabled = this._locked() || !n;
-                else if (key === 'undo') b.disabled = this._locked() || !canUndo;
-                else if (key === 'redo') b.disabled = this._locked() || !canRedo;
-                else b.disabled = this._locked() || !n;
+                const locked = this._locked() || !!this.load;
+                if (['original','markup','preview'].includes(key)) {
+                    b.setAttribute('aria-pressed',String(key === mode));
+                    b.disabled = locked;
+                } else if (key === 'undo') b.disabled = locked || !this.editor?.canUndo();
+                else if (key === 'redo') b.disabled = locked || !this.editor?.canRedo();
+                else if (['prev','next','step-next','accept-all','reject-all'].includes(key)) {
+                    b.disabled = locked || !n || (this.showOriginal && key.endsWith('-all'));
+                } else b.disabled = locked;
             }
-
             if (!this.panel.hidden) this._position(this.panel, this.auditButton);
         }
     }

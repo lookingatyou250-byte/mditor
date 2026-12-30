@@ -1,4 +1,25 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+// Only the isolated world observes a native drop path. Never trust a renderer
+// string or a JS object claiming to be a File. Consume it in the same event.
+let compareDrop = null;
+window.addEventListener('drop', event => {
+    compareDrop = null;
+    if (!event.isTrusted || !event.composedPath().some(node => node?.id === 'rv-other')) return;
+    const files = event.dataTransfer?.files;
+    if (files?.length !== 1) return;
+    const file = files[0];
+    compareDrop = webUtils?.getPathForFile ? webUtils.getPathForFile(file) : file.path;
+    setTimeout(() => { compareDrop = null; }, 0);
+}, true);
+
+function compareFile(filePath, dropped) {
+    if (dropped === undefined) return ipcRenderer.invoke('review-compare-file', filePath);
+    if (dropped !== true || !compareDrop) return Promise.resolve({ ok: false, error: '请拖入一份 Markdown 稿件。' });
+    const other = compareDrop;
+    compareDrop = null;
+    return ipcRenderer.invoke('review-compare-file', filePath, other);
+}
 
 // 暴露安全的 API 给渲染进程
 contextBridge.exposeInMainWorld('electronAPI', {
@@ -20,6 +41,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     onReviewChanged: callback => { ipcRenderer.on('review-changed', (_event, data) => callback(data)); },
     reviewLoad: (filePath, source) => ipcRenderer.invoke('review-load', filePath, source),
     reviewSave: (filePath, token, oldSource, newSource, items) => ipcRenderer.invoke('review-save', filePath, token, oldSource, newSource, items),
+    reviewVersions: filePath => ipcRenderer.invoke('review-versions', filePath),
+    reviewVersion: (filePath, id) => ipcRenderer.invoke('review-version', filePath, id),
+    reviewClearVersions: filePath => ipcRenderer.invoke('review-clear-versions', filePath),
+    reviewCompareFile: compareFile,
+    reviewAsk: (filePath, selection, instruction) => ipcRenderer.invoke('review-ask', filePath, selection, instruction),
+    reviewReply: (filePath, id) => ipcRenderer.invoke('review-reply', filePath, id),
+    reviewCancel: (filePath, id) => ipcRenderer.invoke('review-cancel', filePath, id),
 
     // 读取文件
     readFile: (filePath) => ipcRenderer.invoke('read-file', filePath),

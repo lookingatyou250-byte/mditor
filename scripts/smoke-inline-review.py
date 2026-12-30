@@ -32,7 +32,7 @@ source = (
     '2. 根据权利要求1所述的数据处理装置，其中，所述处理模块包括校验单元。<br>校验单元用于验证数据完整性。\r\n'
 )
 
-with tempfile.TemporaryDirectory(prefix='mditor-review-v440-') as tmp, sync_playwright() as pw:
+with tempfile.TemporaryDirectory(prefix='mditor-qa-') as tmp, sync_playwright() as pw:
     doc = Path(tmp) / '专利权利要求.md'
     side = Path(str(doc) + '.revisions.json')
     doc.write_bytes(source.encode())
@@ -43,7 +43,9 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-v440-') as tmp, sync_play
             port = sock.getsockname()[1]
         env = os.environ.copy()
         env.pop('ELECTRON_RUN_AS_NODE', None)
-        args = [str(binary), '--remote-debugging-port=' + str(port), '--user-data-dir=' + str(Path(tmp) / 'profile')]
+        args = [str(binary), '--remote-debugging-port=' + str(port), '--user-data-dir=' + str(Path(tmp) / 'profile'),
+                '--mditor-qa-hidden', '--remote-debugging-address=127.0.0.1', '--disable-renderer-backgrounding',
+                '--disable-background-timer-throttling']
         if dev:
             args.append(str(root))
         args.append(str(doc))
@@ -61,7 +63,8 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-v440-') as tmp, sync_play
                 raise RuntimeError('No desktop debug endpoint')
             context = browser.contexts[0]
             page = context.pages[0] if context.pages else context.wait_for_event('page')
-            page.wait_for_load_state('domcontentloaded')
+            page.wait_for_load_state('networkidle')
+            context.new_cdp_session(page).send('Emulation.setFocusEmulationEnabled', {'enabled':True})
             page.set_default_timeout(6000)
             expect(page.locator('#file-name')).to_have_text(doc.name)
             return proc, browser, page
@@ -159,7 +162,7 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-v440-') as tmp, sync_play
             p.wait_for_timeout(150)
             p.screenshot(path=out, animations='disabled')
 
-        # 5. Test Clean Preview toggle ("预览定稿" / "显示痕迹")
+        # 5. Switching to the latest projection never resolves changes.
         p.locator('#review-audit').click()
         p.locator('#review-preview').click()
         expect(p.locator('#review-canvas .cm-rv-del')).to_have_count(0)
@@ -167,7 +170,7 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-v440-') as tmp, sync_play
         if out := os.environ.get('MDITOR_PREVIEW_SCREENSHOT'):
             p.wait_for_timeout(120)
             p.screenshot(path=out, animations='disabled')
-        p.locator('#review-preview').click()
+        p.locator('#review-markup').click()
         expect(p.locator('#review-canvas .cm-rv-del').first).to_be_visible()
         p.locator('#review-audit').click()  # close panel
 
@@ -257,6 +260,6 @@ with tempfile.TemporaryDirectory(prefix='mditor-review-v440-') as tmp, sync_play
         final_raw = saved(lambda t: '<del' not in t and '<ins' not in t and '<!--mditor-review' not in t)
         assert '\r\n' in final_raw, 'CRLF line endings were not preserved!'
         assert list(folder.iterdir()) == [doc]
-        print('PASS: v4.4.0 Word-grade CM6 Live-Preview, bold/nested-list/blockquote/HTML editing, zero-leak IME, rapid Backspace, unified Cmd+Z/Redo across edits & accept/reject, clean preview, standalone single-file .md portability!')
+        print('PASS: rich claims, CDP composition, rapid Backspace, undo/redo, preview, portable Markdown and review decisions')
     finally:
         stop(proc, browser)

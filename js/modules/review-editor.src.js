@@ -1,11 +1,11 @@
 /**
- * CodeMirror 6 Live-Preview + Word-Grade Track Changes Engine for mditor (v4.4.0)
+ * CodeMirror 6 live preview + tracked changes for mditor (v4.5.0)
  *
  * Gives reading mode a Typora-clean WYSIWYG canvas backed by CodeMirror 6's
  * industrial-strength IME, multi-line selection, continuous deletion, and unified
  * Cmd+Z / Cmd+Shift+Z history (covering both text edits AND accept/reject decisions).
  */
-import { EditorState, StateEffect, StateField, RangeSetBuilder, Transaction, Prec } from '@codemirror/state';
+import { EditorSelection, EditorState, StateEffect, StateField, RangeSetBuilder, Prec, findClusterBreak } from '@codemirror/state';
 import { EditorView, Decoration, WidgetType, ViewPlugin, keymap, drawSelection } from '@codemirror/view';
 import {
     defaultKeymap, history, historyKeymap, undo, redo, undoDepth, redoDepth,
@@ -17,30 +17,23 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxTree } from '@codemirror/language';
 
 // Effects for unified history-tracked review operations
-const setBaseDocEffect = StateEffect.define();     // { prevBase, nextBase }
+const setReviewEffect = StateEffect.define();      // { prev, next } exact raw review snapshots
+const setBreaksEffect = StateEffect.define();      // newline styles restored by undo/redo
 const setPreviewCleanEffect = StateEffect.define(); // boolean
 const setActiveMarkEffect = StateEffect.define();   // string | null
 const setDelSideEffect = StateEffect.define();      // { pos: number, side: -1 | 1, protectedDel?: boolean } | null
-const refreshPreviewEffect = StateEffect.define();  // null
-const resetStateEffect = StateEffect.define();      // { baseDoc } (non-undoable document reload)
+const finishCompositionEffect = StateEffect.define();
 
-const baseDocField = StateField.define({
-    create: () => '',
-    update(value, tr) {
-        for (const e of tr.effects) {
-            if (e.is(setBaseDocEffect)) value = e.value.nextBase;
-            else if (e.is(resetStateEffect)) value = e.value.baseDoc;
-        }
-        return value;
-    }
-});
+function duringComposition(update) {
+    return update.view.compositionStarted || update.view.composing ||
+        update.transactions.some(tr => tr.isUserEvent('input.type.compose'));
+}
 
 const previewCleanField = StateField.define({
     create: () => false,
     update(value, tr) {
         for (const e of tr.effects) {
             if (e.is(setPreviewCleanEffect)) value = Boolean(e.value);
-            else if (e.is(resetStateEffect)) value = false;
         }
         return value;
     }
@@ -51,7 +44,7 @@ const activeMarkField = StateField.define({
     update(value, tr) {
         for (const e of tr.effects) {
             if (e.is(setActiveMarkEffect)) value = e.value || null;
-            else if (e.is(resetStateEffect)) value = null;
+            else if (e.is(setReviewEffect)) value = null;
         }
         return value;
     }
@@ -70,7 +63,7 @@ const delSideField = StateField.define({
             if (e.is(setDelSideEffect)) {
                 value = e.value ? { pos: e.value.pos, side: e.value.side === 1 ? 1 : -1, protectedDel: Boolean(e.value.protectedDel) } : null;
                 explicit = true;
-            } else if (e.is(resetStateEffect) || e.is(setBaseDocEffect)) {
+            } else if (e.is(setReviewEffect)) {
                 value = null;
                 explicit = true;
             }
@@ -93,20 +86,134 @@ const delSideField = StateField.define({
     }
 });
 
-// Wire baseDoc changes into CodeMirror's native undo/redo history so Cmd+Z seamlessly
-// reverses Accept / Reject / Accept All / Reject All right alongside typing & deleting!
-const reviewHistoryInverter = invertedEffects.of(tr => {
-    const inverted = [];
-    for (const e of tr.effects) {
-        if (e.is(setBaseDocEffect)) {
-            inverted.push(setBaseDocEffect.of({
-                prevBase: e.value.nextBase,
-                nextBase: e.value.prevBase
-            }));
+// CM counts every line break as one UTF-16 unit. Keep exact external endings
+// separately: one code per break, shared unchanged by edits within a line.
+const endings = { n: '\n', b: '\r\n', r: '\r' };
+const breakCode = eol => eol === '\r\n' ? 'b' : eol === '\r' ? 'r' : 'n';
+const toLF = str => str.replace(/\r\n?/g, '\n');
+
+function lineBreaks(base, current) {
+    const preferred = breakCode((base.match(/\r\n?|\n/) || current.match(/\r\n?|\n/) || [])[0]);
+    // Pure LF files need no companion string, even on multiline paste.
+    const codes = preferred === 'n' && !current.includes('\r') ? null :
+        (current.match(/\r\n?|\n/g) || []).map(breakCode).join('');
+    return { preferred, codes };
+}
+
+const breaksField = StateField.define({
+    create: () => lineBreaks('', ''),
+    update(value, tr) {
+        // Joined history events put the earliest inverted effect last.
+        for (let i = tr.effects.length - 1; i >= 0; i--) {
+            const e = tr.effects[i];
+            if (e.is(setReviewEffect)) return e.value.next.breaks;
+            if (e.is(setBreaksEffect)) return e.value;
         }
+        if (!tr.docChanged || value.codes == null) return value;
+        const { codes, preferred } = value;
+        let out = '', start = 0;
+        tr.changes.iterChanges((from, to, _newFrom, _newTo, insert) => {
+            const first = tr.startState.doc.lineAt(from).number - 1;
+            const last = tr.startState.doc.lineAt(to).number - 1;
+            const count = insert.lines - 1;
+            if (last - first === count) return;
+            // Reuse the replaced lines' endings in order (including whole-file
+            // comparison); new lines borrow the local style, not the input's.
+            out += codes.slice(start, first + Math.min(count, last - first));
+            if (count > last - first) out += (codes[first] || codes[first - 1] || preferred).repeat(count - (last - first));
+            start = last;
+        });
+        const next = out + codes.slice(start);
+        return next === codes ? value : { preferred, codes: next };
     }
-    return inverted;
 });
+
+function rawText(state) {
+    const { codes } = state.field(breaksField);
+    if (!codes) return state.doc.toString();
+    if (!codes.includes('n') && !codes.includes('r')) return state.doc.sliceString(0, state.doc.length, '\r\n');
+    let i = 0;
+    return state.doc.toString().replace(/\n/g, (_, pos, text) => {
+        const code = codes[i++];
+        // Deleting x from "\rx\n" must keep two line breaks, not fuse them
+        // into one CRLF and invalidate every subsequent source coordinate.
+        return code === 'n' && codes[i - 2] === 'r' && text[pos - 1] === '\n' ? '\r\n' : endings[code];
+    });
+}
+
+// Invert review decisions even when the visible CM document didn't change.
+// Ordinary typing must not retain a full document for each history entry.
+const reviewHistoryInverter = invertedEffects.of(tr => {
+    for (const e of tr.effects) {
+        if (e.is(setReviewEffect)) return [setReviewEffect.of({ prev: e.value.next, next: e.value.prev })];
+    }
+    const before = tr.startState.field(breaksField);
+    return tr.docChanged && before !== tr.state.field(breaksField) ? [setBreaksEffect.of(before)] : [];
+});
+
+// Only CRLF needs an offset adjustment. Index each document once, then use
+// lower bounds instead of rescanning the prefix for every revision boundary.
+function indexOffsets(raw) {
+    const pairs = [];
+    for (let i = raw.indexOf('\r\n'); i !== -1; i = raw.indexOf('\r\n', i + 2)) pairs.push(i);
+    function count(pos, projected) {
+        let lo = 0, hi = pairs.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (pairs[mid] - (projected ? mid : 0) < pos) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+    return {
+        raw,
+        internal: pos => pos - count(pos, false),
+        external: pos => pos + count(pos, true)
+    };
+}
+
+function reviewSnapshot(base, current, items) {
+    return { base: indexOffsets(base), current: indexOffsets(current), items, breaks: lineBreaks(base, current) };
+}
+
+// Older on-disk revisions may have an endpoint between CR and LF. Like the
+// offset map, assign the single visible LF to the fragment containing the LF.
+function projectFragment(raw, end, fragment) {
+    if (fragment.endsWith('\r') && raw[end] === '\n') fragment = fragment.slice(0, -1);
+    return toLF(fragment);
+}
+
+function internalItems({ base, current, items }) {
+    if (!base.raw.includes('\r') && !current.raw.includes('\r')) return items;
+    return items.map(it => ({ ...it,
+        start: base.internal(it.start), end: base.internal(it.end),
+        curStart: current.internal(it.curStart), curEnd: current.internal(it.curEnd),
+        before: projectFragment(base.raw, it.end, it.before),
+        after: projectFragment(current.raw, it.curEnd, it.after)
+    }));
+}
+
+function editSnapshot(prev, state, changes) {
+    const current = rawText(state);
+    let change;
+    changes?.iterChangedRanges((from, to) => {
+        change = { from: change?.from ?? prev.current.external(from), to: prev.current.external(to) };
+    });
+    const items = getReviewDiff().compute(prev.base.raw, current, prev.items, { change });
+    return { base: prev.base, current: indexOffsets(current), items, breaks: state.field(breaksField) };
+}
+
+function replacementChanges(state, from, to, before, insert) {
+    const { codes } = state.field(breaksField);
+    // For mixed-ending comparisons, do not shift the endings of every untouched
+    // line when a whole paragraph was added at the start of the other draft.
+    if (codes && before.includes('\n') && insert.includes('\n') && /[^n]/.test(codes) && /[^b]/.test(codes)) {
+        return getReviewDiff().compute(before, insert).map(it => ({
+            from: from + it.start, to: from + it.end, insert: it.after
+        }));
+    }
+    return { from, to, insert };
+}
 
 class DeletedTextWidget extends WidgetType {
     constructor(item, isCurrent, side) {
@@ -154,38 +261,162 @@ function getReviewDiff() {
     throw new Error('ReviewDiff must be loaded before MditorReviewEditor');
 }
 
-function selectionOverlapsRange(selection, from, to) {
-    for (const r of selection.ranges) {
-        if (r.from <= to && r.to >= from) return true;
+// Items are hydrated in source order and do not overlap. Touching an edge
+// doesn't modify the delimiter: deleting the last glyph of a bold word, for
+// example, must not make its trailing '**' suddenly appear under the pointer.
+function firstItemAt(items, pos) {
+    let lo = 0, hi = items.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (items[mid].curEnd < pos) lo = mid + 1;
+        else hi = mid;
     }
-    return false;
-}
-
-function selectionOnLine(state, lineFrom, lineTo) {
-    for (const r of state.selection.ranges) {
-        if (r.from <= lineTo && r.to >= lineFrom) return true;
-    }
-    return false;
+    return lo;
 }
 
 function itemsTouchRange(items, from, to) {
-    for (const it of items) {
-        if (it.curStart <= to && it.curEnd >= from) return true;
+    for (let i = firstItemAt(items, from); i < items.length && items[i].curStart < to; i++) {
+        if (items[i].curEnd > from) return true;
     }
     return false;
 }
 
-// Typora-grade Live Preview decorations (headings, bold, italic, code, quotes, lists, hr)
-// Never hides syntax while composing or when a revision touches those syntax chars.
+const wordSegmenter = typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('zh-Hans', { granularity: 'word' }) : null;
+// ICU often segments 模块 as 模 + 块. Join common technical compounds only,
+// never an arbitrary preceding verb, conjunction or the whole Chinese clause.
+const technicalTerm = /权利要求书?|说明书|实施例|处理器|存储器|(?:接收|发送|发射|传输|收发|通信|控制|处理|检测|识别|获取|采集|编码|解码|显示|存储|计算|输入|输出|电源|驱动|转换|判断|连接|定位|监测|反馈|调节|解调|调制)(?:模块|单元|电路|装置)|模块|单元/g;
+
+function wordAt(state, hit, atoms = Decoration.none) {
+    const line = state.doc.lineAt(hit.pos);
+    if (!line.length) return EditorSelection.cursor(hit.pos);
+    // assoc=-1 means the right half of the glyph just BEFORE the caret.
+    let index = Math.min(line.to - 1, Math.max(line.from, hit.pos - (hit.assoc < 0 ? 1 : 0)));
+    let start = Math.max(line.from, index - 128), end = Math.min(line.to, index + 129);
+    atoms.between(start, end, (from, to, deco) => {
+        if (from <= index && index < to) index = deco.spec.edge < 0 ? from - 1 : to;
+        if (to <= index) start = Math.max(start, to);
+        if (from > index) end = Math.min(end, from);
+    });
+    if (index < start || index >= end) return EditorSelection.cursor(hit.pos);
+    const text = state.sliceDoc(start, end), offset = index - start;
+    technicalTerm.lastIndex = 0;
+    for (let m; (m = technicalTerm.exec(text)) && m.index <= offset;) {
+        if (offset < m.index + m[0].length) return EditorSelection.range(start + m.index, start + m.index + m[0].length);
+    }
+    const part = wordSegmenter?.segment(text).containing(offset);
+    if (part) return EditorSelection.range(start + part.index, start + part.index + part.segment.length);
+    // Older engines: keep Latin identifiers and grapheme clusters intact, but
+    // don't revert to CodeMirror's unbounded CJK character-category selection.
+    let from = 0, to = 0;
+    while (to <= offset) { from = to; to = findClusterBreak(text, to); }
+    if (/^[\w]+$/.test(text.slice(from, to))) {
+        while (from > 0 && /\w/.test(text[from - 1])) from--;
+        while (to < text.length && /\w/.test(text[to])) to++;
+    }
+    return EditorSelection.range(start + from, start + to);
+}
+
+// CM owns mouse capture, auto-scroll, shift-click, drag-and-drop, and triple
+// click. Specialize only the double-click unit and direct hits on deleted ink.
+function mouseSelection(view, event, atoms, items) {
+    if (event.button !== 0 || view.compositionStarted) return null;
+    const deleted = event.target?.closest?.('.cm-rv-del');
+    const word = event.detail === 2 && !deleted;
+    if (!word && !deleted) return null;
+    const rangeAt = e => {
+        const hit = view.posAndSideAtCoords({ x: e.clientX, y: e.clientY }, false);
+        return word ? wordAt(view.state, hit, atoms) : EditorSelection.cursor(hit.pos, hit.assoc);
+    };
+    const item = deleted && items.find(it => it.id === deleted.dataset.rvId);
+    let first = item ? EditorSelection.cursor(item.curStart) : rangeAt(event);
+    let selection = view.state.selection;
+    return {
+        update(update) {
+            if (update.docChanged) {
+                first = first.map(update.changes);
+                selection = selection.map(update.changes);
+                atoms = atoms.map(update.changes);
+            }
+        },
+        get(e, extend, multiple) {
+            const cur = e === event || (deleted && deleted.contains(e.target)) ? first : rangeAt(e);
+            if (extend) return selection.replaceRange(selection.main.extend(cur.from, cur.to));
+            const range = cur.from < first.from ? EditorSelection.range(first.to, cur.from) :
+                EditorSelection.range(first.from, cur.to);
+            return multiple ? selection.addRange(range) : EditorSelection.create([range]);
+        }
+    };
+}
+
+// Two offsets can describe one visual boundary: "甲|**乙**" and "甲**|乙**".
+// A left/right step should consume one visible grapheme, not spend a key on
+// the invisible delimiter. Never skip actual bullets or a deletion widget.
+function skipSyntax(atoms, pos, dir, findDel, inwardOnly = false) {
+    for (;;) {
+        let target = pos;
+        atoms.between(pos, pos, (from, to, value) => {
+            if (value.spec.widget || (inwardOnly && value.spec.edge !== dir)) return;
+            if (dir === 1 && from <= pos && pos < to) target = to;
+            if (dir === -1 && to >= pos && pos > from) target = from;
+        });
+        if (target === pos || findDel(target)) return target;
+        pos = target;
+    }
+}
+
+function moveAcrossSyntax(view, atoms, dir, findDel, extend) {
+    const { main } = view.state.selection;
+    if (!main.empty && !extend) return false;
+    const start = skipSyntax(atoms, main.head, dir, findDel);
+    const step = start !== main.head && findDel(start) ? EditorSelection.cursor(start) :
+        view.moveByChar(start === main.head ? main : EditorSelection.cursor(start), dir > 0);
+    const end = findDel(step.head) || extend ? step.head : skipSyntax(atoms, step.head, dir, findDel, true);
+    if (start === main.head && end === step.head && !extend) return false;
+    const selection = extend ? EditorSelection.range(main.anchor, end) : EditorSelection.cursor(end, -dir);
+    view.dispatch({ selection, scrollIntoView: true, userEvent: 'select' });
+    return true;
+}
+
+// At an invisible delimiter, native atomic deletion would remove just one
+// half of a Markdown pair. Delete the adjacent visible grapheme instead.
+function deleteAcrossSyntax(view, atoms, dir, findDel) {
+    const pos = view.state.selection.main.head;
+    const next = skipSyntax(atoms, pos, dir, findDel);
+    if (next === pos) return false;
+    if (findDel(next)) {
+        view.dispatch({ selection: { anchor: next }, effects: setDelSideEffect.of({ pos: next, side: -dir }) });
+        return true;
+    }
+    const line = view.state.doc.lineAt(next);
+    let target = line.from + findClusterBreak(line.text, next - line.from, dir > 0);
+    if (target === next) target += dir;
+    if (target < 0 || target > view.state.doc.length) return true;
+    const from = Math.min(next, target), to = Math.max(next, target);
+    view.dispatch({ changes: { from, to }, selection: { anchor: from },
+        scrollIntoView: true, userEvent: dir < 0 ? 'delete.backward' : 'delete.forward' });
+    return true;
+}
+
+// Render only the visible neighborhood, not all the lines of a 100k-character
+// quote/fence that happens to intersect the viewport. Replacements are also
+// exposed as atoms; marks and whole paragraphs must never become atomic.
 function buildLivePreviewDecos(view, items) {
     const state = view.state;
     const decos = [];
     const { from: vpFrom, to: vpTo } = view.viewport;
     const tree = syntaxTree(state);
+    const start = Math.max(0, vpFrom - 500), end = Math.min(state.doc.length, vpTo + 500);
+    const syntax = (from, to, edge, widget) => {
+        if (to <= from) return;
+        // ViewPlugin replacements must never span a line break.
+        const replace = to <= state.doc.lineAt(from).to && !itemsTouchRange(items, from, to);
+        decos.push({ from, to, replace, deco: replace ? Decoration.replace({ edge, widget }) :
+            Decoration.mark({ class: 'cm-lp-syntax' }) });
+    };
 
     tree.iterate({
-        from: Math.max(0, vpFrom - 500),
-        to: Math.min(state.doc.length, vpTo + 500),
+        from: start, to: end,
         enter(node) {
             const { name, from, to } = node;
             if (from > to) return;
@@ -196,16 +427,12 @@ function buildLivePreviewDecos(view, items) {
                     const line = state.doc.lineAt(from);
                     decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: `cm-lp-h cm-lp-h${level}` }) });
                 }
-            } else if (name === 'HeaderMark') {
+            } else if (name === 'HeaderMark' || name === 'QuoteMark') {
                 const line = state.doc.lineAt(from);
                 let markTo = to;
                 if (markTo < line.to && state.doc.sliceString(markTo, markTo + 1) === ' ') markTo++;
-                const active = selectionOnLine(state, line.from, line.to);
-                if (!active && !itemsTouchRange(items, from, markTo)) {
-                    decos.push({ from, to: markTo, deco: Decoration.replace({}) });
-                } else {
-                    decos.push({ from, to: markTo, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
-                }
+                if (from === line.from && markTo === line.to) return;
+                syntax(from, markTo, name === 'HeaderMark' && to === line.to ? -1 : 1);
             } else if (name === 'StrongEmphasis') {
                 decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-bold' }) });
             } else if (name === 'Emphasis') {
@@ -216,70 +443,41 @@ function buildLivePreviewDecos(view, items) {
                 decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-code' }) });
             } else if (name === 'EmphasisMark' || name === 'CodeMark' || name === 'StrikethroughMark') {
                 const parent = node.node.parent;
-                const pFrom = parent ? parent.from : from;
-                const pTo = parent ? parent.to : to;
-                const active = selectionOverlapsRange(state.selection, pFrom, pTo);
-                if (!active && !itemsTouchRange(items, from, to)) {
-                    decos.push({ from, to, deco: Decoration.replace({}) });
-                } else {
-                    decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
-                }
-            } else if (name === 'Blockquote') {
-                const startLine = state.doc.lineAt(from).number;
-                const endLine = state.doc.lineAt(Math.max(from, to - 1)).number;
+                if (parent && parent.name !== 'FencedCode') syntax(from, to, from === parent.from ? 1 : -1);
+            } else if (name === 'Blockquote' || name === 'FencedCode') {
+                const startLine = state.doc.lineAt(Math.max(start, from)).number;
+                const endLine = state.doc.lineAt(Math.min(end, Math.max(from, to - 1))).number;
+                const deco = Decoration.line({ class: name === 'Blockquote' ? 'cm-lp-quote' : 'cm-lp-codeblock' });
                 for (let ln = startLine; ln <= endLine; ln++) {
                     const line = state.doc.line(ln);
-                    decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-lp-quote' }) });
-                }
-            } else if (name === 'QuoteMark') {
-                const line = state.doc.lineAt(from);
-                let markTo = to;
-                if (markTo < line.to && state.doc.sliceString(markTo, markTo + 1) === ' ') markTo++;
-                const active = selectionOnLine(state, line.from, line.to);
-                if (!active && !itemsTouchRange(items, from, markTo)) {
-                    decos.push({ from, to: markTo, deco: Decoration.replace({}) });
-                } else {
-                    decos.push({ from, to: markTo, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
+                    decos.push({ from: line.from, to: line.from, deco });
                 }
             } else if (name === 'ListMark') {
                 const line = state.doc.lineAt(from);
                 const raw = state.doc.sliceString(from, to);
                 let markTo = to;
                 if (markTo < line.to && state.doc.sliceString(markTo, markTo + 1) === ' ') markTo++;
-                if ((raw === '-' || raw === '*' || raw === '+') && !selectionOverlapsRange(state.selection, from, markTo) && !itemsTouchRange(items, from, markTo)) {
-                    decos.push({ from, to: markTo, deco: Decoration.replace({ widget: new BulletMarkWidget() }) });
+                decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-lp-list' }) });
+                if (raw === '-' || raw === '*' || raw === '+') {
+                    syntax(from, markTo, 1, new BulletMarkWidget());
                 } else {
                     decos.push({ from, to: markTo, deco: Decoration.mark({ class: 'cm-lp-list-mark' }) });
                 }
             } else if (name === 'HorizontalRule') {
                 const line = state.doc.lineAt(from);
-                if (!selectionOnLine(state, line.from, line.to) && !itemsTouchRange(items, from, to)) {
+                if (!itemsTouchRange(items, from, to)) {
                     decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-lp-hr-line' }) });
                     decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-hr-hidden' }) });
                 } else {
                     decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
                 }
-            } else if (name === 'FencedCode') {
-                const startLine = state.doc.lineAt(from).number;
-                const endLine = state.doc.lineAt(Math.max(from, to - 1)).number;
-                for (let ln = startLine; ln <= endLine; ln++) {
-                    const line = state.doc.line(ln);
-                    decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-lp-codeblock' }) });
-                }
             } else if (name === 'Link') {
-                const active = selectionOverlapsRange(state.selection, from, to);
-                const touched = itemsTouchRange(items, from, to);
-                const text = state.doc.sliceString(from, to);
-                const split = text.indexOf('](');
-                if (split > 1 && text.startsWith('[') && text.endsWith(')')) {
-                    decos.push({ from: from + 1, to: from + split, deco: Decoration.mark({ class: 'cm-lp-link' }) });
-                    if (!active && !touched) {
-                        decos.push({ from, to: from + 1, deco: Decoration.replace({}) });
-                        decos.push({ from: from + split, to, deco: Decoration.replace({}) });
-                    } else {
-                        decos.push({ from, to: from + 1, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
-                        decos.push({ from: from + split, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
-                    }
+                const marks = node.node.getChildren('LinkMark');
+                const split = marks[1]?.from;
+                if (split > from + 1 && state.sliceDoc(split, split + 2) === '](' && state.sliceDoc(to - 1, to) === ')') {
+                    decos.push({ from: from + 1, to: split, deco: Decoration.mark({ class: 'cm-lp-link' }) });
+                    syntax(from, from + 1, 1);
+                    syntax(split, to, -1);
                 }
             } else if (name === 'HTMLTag') {
                 decos.push({ from, to, deco: Decoration.mark({ class: 'cm-lp-syntax' }) });
@@ -290,24 +488,28 @@ function buildLivePreviewDecos(view, items) {
     // Sort strictly in CM6 RangeSetBuilder order: from, then startSide (line decos first), then to.
     decos.sort((a, b) => a.from - b.from || (a.deco.startSide - b.deco.startSide) || (a.to - b.to));
     const builder = new RangeSetBuilder();
+    const atoms = new RangeSetBuilder();
     let lastReplaceTo = -1;
     for (const d of decos) {
-        // Only prevent overlapping replace decorations against other replace decorations;
-        // NEVER drop Decoration.mark (like .cm-lp-bold) or Decoration.line!
-        const isReplace = Boolean(d.from < d.to && d.deco.spec && !d.deco.spec.class && !d.deco.spec.attributes);
-        if (isReplace && d.from < lastReplaceTo) continue;
-        try {
-            builder.add(d.from, d.to, d.deco);
-            if (isReplace) lastReplaceTo = Math.max(lastReplaceTo, d.to);
-        } catch { /* ignore overlapping syntax edge */ }
+        if (d.replace) {
+            if (d.from < lastReplaceTo) continue;
+            atoms.add(d.from, d.to, d.deco);
+            lastReplaceTo = d.to;
+        }
+        builder.add(d.from, d.to, d.deco);
     }
-    return builder.finish();
+    return { decorations: builder.finish(), atoms: atoms.finish() };
 }
 
-function buildReviewDecos(state, items, previewClean, activeId, delSide) {
+function buildReviewDecos(view, items) {
+    const { state, viewport } = view;
+    const previewClean = state.field(previewCleanField);
     if (previewClean || !items.length) return Decoration.none;
+    const activeId = state.field(activeMarkField), delSide = state.field(delSideField);
     const decos = [];
-    for (const it of items) {
+    for (let i = firstItemAt(items, viewport.from - 500); i < items.length; i++) {
+        const it = items[i];
+        if (it.curStart > viewport.to + 500) break;
         const isCurrent = Boolean(activeId && it.id === activeId);
         if (it.before) {
             const pos = Math.max(0, Math.min(state.doc.length, it.curStart));
@@ -344,35 +546,32 @@ function buildReviewDecos(state, items, previewClean, activeId, delSide) {
     return builder.finish();
 }
 
-// Typora-grade visual theme synced directly to mditor's CSS variables & 6 themes
+// Only animate explicit jumps to a measured line. CM must handle distant
+// virtualized destinations, typing and keyboard auto-scroll synchronously.
+const smoothNavigation = EditorView.scrollHandler.of((view, range, options) => {
+    if (!['center', 'start'].includes(options.y) || view.compositionStarted ||
+        view.win.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+    const { scrollDOM } = view;
+    if (!scrollDOM.clientHeight || range.head < view.viewport.from || range.head > view.viewport.to) return false;
+    const line = view.lineBlockAt(range.head);
+    const target = line.top + view.documentTop - scrollDOM.getBoundingClientRect().top -
+        (options.y === 'start' ? options.yMargin : (scrollDOM.clientHeight - line.height) / 2);
+    if (Math.abs(target) > scrollDOM.clientHeight * 2 || line.height > scrollDOM.clientHeight) return false;
+    scrollDOM.scrollBy({ top: target, behavior: 'smooth' });
+    return true;
+});
+
+// Typography lives in review-canvas.css; keep only CM-specific layer settings here.
 const reviewCanvasTheme = EditorView.theme({
     '&': {
         height: '100%',
-        backgroundColor: 'transparent',
-        color: 'var(--text-primary)',
-        fontFamily: 'var(--reader-font-family, var(--font-sans))',
-        fontSize: 'var(--reader-font-size, 16px)'
+        backgroundColor: 'transparent'
     },
     '&.cm-focused': {
         outline: 'none'
     },
     '.cm-scroller': {
-        overflow: 'auto',
-        padding: '40px 40px 120px',
-        fontFamily: 'inherit',
-        lineHeight: '1.8'
-    },
-    '.cm-content': {
-        maxWidth: 'min(var(--content-max-width, 880px), 100%)',
-        margin: '0 auto',
-        padding: '0',
-        caretColor: 'var(--color-accent)',
-        fontFamily: 'inherit'
-    },
-    '.cm-line': {
-        padding: '2px 4px',
-        lineHeight: '1.8',
-        wordBreak: 'break-word'
+        overflow: 'auto'
     },
     '.cm-cursor': {
         borderLeftWidth: '2px',
@@ -386,16 +585,11 @@ const reviewCanvasTheme = EditorView.theme({
     }
 });
 
-function toLF(str) {
-    return typeof str === 'string' ? str.replace(/\r\n/g, '\n') : '';
-}
-
-function restoreLineEndings(str, useCRLF) {
-    if (!useCRLF || typeof str !== 'string') return str;
-    return str.replace(/\r?\n/g, '\r\n');
-}
-
 class MditorReviewEditor {
+    static parseMarkdown(text) {
+        return markdownLanguage.parser.parse(text);
+    }
+
     constructor() {
         this.view = null;
         this.container = null;
@@ -404,49 +598,46 @@ class MditorReviewEditor {
         this.onMarkClick = null;
         this.onMarkHover = null;
         this.onMarkLeave = null;
-        this.useCRLF = false;
+        this._snapshot = null;
     }
 
-    _toExternalItems(baseLF, curLF, lfItems) {
-        if (!this.useCRLF) {
-            return { base: baseLF, current: curLF, items: lfItems };
-        }
-        const base = restoreLineEndings(baseLF, true);
-        const current = restoreLineEndings(curLF, true);
-        // Map each LF offset -> CRLF offset (each '\n' before pos adds +1)
-        const mapOffset = (strLF, pos) => {
-            let nl = 0;
-            for (let i = 0; i < pos; i++) if (strLF.charCodeAt(i) === 10) nl++;
-            return pos + nl;
-        };
-        const items = lfItems.map(it => ({
-            ...it,
-            start: mapOffset(baseLF, it.start),
-            end: mapOffset(baseLF, it.end),
-            curStart: mapOffset(curLF, it.curStart),
-            curEnd: mapOffset(curLF, it.curEnd),
-            before: restoreLineEndings(it.before, true),
-            after: restoreLineEndings(it.after, true)
-        }));
-        return { base, current, items };
+    _setSnapshot(snapshot) {
+        this._snapshot = snapshot;
+        this.items = internalItems(snapshot);
     }
 
-    _toInternalItems(baseRaw, extItems) {
-        if (!this.useCRLF || !extItems || !extItems.length) return extItems || [];
-        const mapToLF = (strRaw, pos) => {
-            let cr = 0;
-            for (let i = 0; i < pos; i++) {
-                if (strRaw.charCodeAt(i) === 13 && strRaw.charCodeAt(i + 1) === 10) cr++;
-            }
-            return pos - cr;
-        };
-        return extItems.map(it => ({
-            ...it,
-            start: mapToLF(baseRaw, it.start),
-            end: mapToLF(baseRaw, it.end),
-            before: toLF(it.before),
-            after: toLF(it.after)
-        }));
+    _external() {
+        const { base, current, items } = this._snapshot;
+        return { base: base.raw, current: current.raw, items };
+    }
+
+    _createState(base, current, items, extensions = []) {
+        const diff = getReviewDiff();
+        const hydrated = items.length ? diff.hydrateCurrentOffsets(base, items) : diff.compute(base, current, []);
+        this._setSnapshot(reviewSnapshot(base, current, hydrated));
+        return EditorState.create({
+            doc: toLF(current),
+            extensions: [
+                breaksField.init(() => this._snapshot.breaks), previewCleanField, activeMarkField, delSideField,
+                history({ minDepth: 200, newGroupDelay: 350 }), reviewHistoryInverter,
+                markdown({ base: markdownLanguage }), extensions
+            ]
+        });
+    }
+
+    _updateSnapshot(update, afterComposition) {
+        const prev = this._snapshot;
+        const review = update.transactions.flatMap(tr => tr.effects).find(e => e.is(setReviewEffect));
+        if (!review && !update.docChanged && !afterComposition) return false;
+        const next = review ? review.value.next : editSnapshot(prev, update.state, afterComposition ? null : update.changes);
+        if (!review && prev.current.raw === next.current.raw) return false;
+        this._setSnapshot(next);
+        this.onStateChange?.({
+            ...this._external(), composing: false,
+            isHistory: update.transactions.some(tr => tr.isUserEvent('undo') || tr.isUserEvent('redo')),
+            baseChanged: prev.base.raw !== next.base.raw
+        });
+        return true;
     }
 
     init(container, baseDoc, currentDoc, initialItems = [], callbacks = {}) {
@@ -457,18 +648,17 @@ class MditorReviewEditor {
         this.onMarkHover = callbacks.onMarkHover || null;
         this.onMarkLeave = callbacks.onMarkLeave || null;
         this.onProtectedDelete = callbacks.onProtectedDelete || null;
-        this.useCRLF = baseDoc.includes('\r\n');
-
-        const baseLF = toLF(baseDoc);
-        const currentLF = toLF(currentDoc);
-        const diffApi = getReviewDiff();
         const self = this;
-        const internalInitial = this._toInternalItems(baseDoc, initialItems);
-        this.items = internalInitial.length
-            ? diffApi.hydrateCurrentOffsets(baseLF, internalInitial)
-            : diffApi.compute(baseLF, currentLF, []);
 
-        const findDelAt = pos => self.items.find(it => it.before && it.curStart === pos) || null;
+        const findDelAt = pos => {
+            if (self.isPreviewClean()) return null;
+            for (let i = firstItemAt(self.items, pos); i < self.items.length && self.items[i].curStart <= pos; i++) {
+                const it = self.items[i];
+                if (it.before && it.curStart === pos) return it;
+            }
+            return null;
+        };
+        const atomsFor = view => view.plugin(livePreviewPlugin)?.atoms || Decoration.none;
         const getDelSide = (state, pos) => {
             const ds = state.field(delSideField);
             return (ds && ds.pos === pos) ? ds.side : -1;
@@ -499,7 +689,7 @@ class MditorReviewEditor {
         // 3. Clicking or dragging solely on a red <del> marks it protected so neither Backspace
         //    nor Delete accidentally eats neighboring undeleted characters.
         const handleBackwardDelete = baseCmd => view => {
-            if (view.composing || view.state.field(previewCleanField)) return false;
+            if (view.compositionStarted) return false;
             const sel = view.state.selection.main;
             if (sel.empty) {
                 const pos = sel.head;
@@ -518,7 +708,7 @@ class MditorReviewEditor {
                 }
                 const prevItems = self.items;
                 const prevPos = pos;
-                const ok = baseCmd(view);
+                const ok = deleteAcrossSyntax(view, atomsFor(view), -1, findDelAt) || baseCmd(view);
                 if (!ok) return false;
                 const newPos = view.state.selection.main.head;
                 const deletedInserted = newPos < prevPos && isInsideInsertion(prevItems, newPos, prevPos);
@@ -541,7 +731,7 @@ class MditorReviewEditor {
         };
 
         const handleForwardDelete = baseCmd => view => {
-            if (view.composing || view.state.field(previewCleanField)) return false;
+            if (view.compositionStarted) return false;
             const sel = view.state.selection.main;
             if (sel.empty) {
                 const pos = sel.head;
@@ -558,7 +748,7 @@ class MditorReviewEditor {
                         return true;
                     }
                 }
-                const ok = baseCmd(view);
+                const ok = deleteAcrossSyntax(view, atomsFor(view), 1, findDelAt) || baseCmd(view);
                 if (!ok) return false;
                 const newPos = view.state.selection.main.head;
                 if (findDelAt(newPos)) {
@@ -579,7 +769,7 @@ class MditorReviewEditor {
         };
 
         const handleArrowLeft = view => {
-            if (view.composing || view.state.field(previewCleanField)) return false;
+            if (view.compositionStarted) return false;
             const sel = view.state.selection.main;
             if (!sel.empty) {
                 const target = sel.from;
@@ -594,7 +784,7 @@ class MditorReviewEditor {
                 view.dispatch({ effects: setDelSideEffect.of({ pos, side: 1, protectedDel: false }) });
                 return true;
             }
-            const ok = cursorCharLeft(view);
+            const ok = moveAcrossSyntax(view, atomsFor(view), -1, findDelAt, false) || cursorCharLeft(view);
             if (!ok) return false;
             const newPos = view.state.selection.main.head;
             if (newPos !== pos && findDelAt(newPos)) {
@@ -604,7 +794,7 @@ class MditorReviewEditor {
         };
 
         const handleArrowRight = view => {
-            if (view.composing || view.state.field(previewCleanField)) return false;
+            if (view.compositionStarted) return false;
             const sel = view.state.selection.main;
             if (!sel.empty) {
                 const target = sel.to;
@@ -619,7 +809,7 @@ class MditorReviewEditor {
                 view.dispatch({ effects: setDelSideEffect.of({ pos, side: -1, protectedDel: false }) });
                 return true;
             }
-            const ok = cursorCharRight(view);
+            const ok = moveAcrossSyntax(view, atomsFor(view), 1, findDelAt, false) || cursorCharRight(view);
             if (!ok) return false;
             const newPos = view.state.selection.main.head;
             if (newPos !== pos && findDelAt(newPos)) {
@@ -639,71 +829,31 @@ class MditorReviewEditor {
             { key: 'Alt-Delete', run: handleForwardDelete(deleteGroupForward) },
             { key: 'Ctrl-Delete', run: handleForwardDelete(deleteGroupForward) },
             { mac: 'Ctrl-d', run: handleForwardDelete(deleteCharForward) },
-            { key: 'ArrowLeft', run: handleArrowLeft },
-            { key: 'ArrowRight', run: handleArrowRight }
+            { key: 'ArrowLeft', run: handleArrowLeft, shift: view => !view.compositionStarted && moveAcrossSyntax(view, atomsFor(view), -1, findDelAt, true) },
+            { key: 'ArrowRight', run: handleArrowRight, shift: view => !view.compositionStarted && moveAcrossSyntax(view, atomsFor(view), 1, findDelAt, true) }
         ]));
 
         const livePlugin = ViewPlugin.fromClass(class {
             constructor(view) {
-                this.reviewDecos = buildReviewDecos(
-                    view.state,
-                    self.items,
-                    view.state.field(previewCleanField),
-                    view.state.field(activeMarkField),
-                    view.state.field(delSideField)
-                );
+                this.reviewDecos = buildReviewDecos(view, self.items);
             }
 
             update(update) {
-                const composing = update.view.composing ||
-                    update.transactions.some(tr => tr.isUserEvent('input.type.compose'));
-                const baseChanged = update.transactions.some(tr =>
-                    tr.effects.some(e => e.is(setBaseDocEffect) || e.is(resetStateEffect))
-                );
-                const metaChanged = update.transactions.some(tr =>
-                    tr.effects.some(e => e.is(setPreviewCleanEffect) || e.is(setActiveMarkEffect) || e.is(setDelSideEffect))
-                );
-                const delSideChanged = update.startState.field(delSideField) !== update.state.field(delSideField);
-
-                // CRITICAL FOR ZERO IME GLITCHES:
-                // Never create/destroy/move widgets or syntax replacements while macOS/Windows IMK is composing!
-                if (composing && !baseChanged && !metaChanged) {
-                    if (update.docChanged) {
-                        this.reviewDecos = this.reviewDecos.map(update.changes);
-                    }
+                // Even the first key can arrive before view.composing turns true.
+                // Do not replace the composition DOM or publish its intermediate text.
+                if (duringComposition(update)) {
+                    if (update.docChanged) this.reviewDecos = this.reviewDecos.map(update.changes);
+                    self._pendingComposition = true;
                     return;
                 }
-
-                const docChanged = update.docChanged;
-                if (docChanged || baseChanged) {
-                    const nextBase = update.state.field(baseDocField);
-                    const nextCur = update.state.doc.toString();
-                    self.items = diffApi.compute(nextBase, nextCur, self.items);
-                }
-
-                if (docChanged || baseChanged || metaChanged || delSideChanged) {
-                    this.reviewDecos = buildReviewDecos(
-                        update.state,
-                        self.items,
-                        update.state.field(previewCleanField),
-                        update.state.field(activeMarkField),
-                        update.state.field(delSideField)
-                    );
-                }
-
-                if ((docChanged || baseChanged) && self.onStateChange) {
-                    const isReset = update.transactions.some(tr => tr.effects.some(e => e.is(resetStateEffect)));
-                    if (!isReset) {
-                        const ext = self._toExternalItems(update.state.field(baseDocField), update.state.doc.toString(), self.items);
-                        self.onStateChange({
-                            base: ext.base,
-                            current: ext.current,
-                            items: ext.items,
-                            composing: update.view.composing,
-                            isHistory: update.transactions.some(tr => tr.isUserEvent('undo') || tr.isUserEvent('redo')),
-                            baseChanged
-                        });
-                    }
+                const finish = self._pendingComposition && (update.docChanged || update.transactions.some(tr =>
+                    tr.effects.some(e => e.is(finishCompositionEffect))));
+                if (finish) self._pendingComposition = false;
+                const changed = self._updateSnapshot(update, finish);
+                if (changed || finish || update.viewportChanged || update.startState.field(delSideField) !== update.state.field(delSideField) ||
+                    update.startState.field(previewCleanField) !== update.state.field(previewCleanField) ||
+                    update.startState.field(activeMarkField) !== update.state.field(activeMarkField)) {
+                    this.reviewDecos = buildReviewDecos(update.view, self.items);
                 }
             }
         }, {
@@ -712,51 +862,37 @@ class MditorReviewEditor {
 
         const livePreviewPlugin = ViewPlugin.fromClass(class {
             constructor(view) {
-                this.decorations = buildLivePreviewDecos(view, self.items);
+                this.build(view);
+            }
+            build(view) {
+                const items = view.state.field(previewCleanField) ? [] : self.items;
+                Object.assign(this, buildLivePreviewDecos(view, items));
             }
             update(update) {
-                if (update.view.composing) {
-                    if (update.docChanged) this.decorations = this.decorations.map(update.changes);
+                if (duringComposition(update)) {
+                    if (update.docChanged) {
+                        this.decorations = this.decorations.map(update.changes);
+                        this.atoms = this.atoms.map(update.changes);
+                    }
                     return;
                 }
-                const structural = update.docChanged || update.viewportChanged ||
-                    update.transactions.some(tr => tr.effects.some(e => e.is(setBaseDocEffect) || e.is(resetStateEffect) || e.is(refreshPreviewEffect)));
-                // Never expand/collapse syntax markers mid-drag or while holding a text selection!
-                // Doing so shifts text horizontally under the pointer and breaks word selection.
-                if (!structural && (self.isPointerDragging || !update.state.selection.main.empty)) {
-                    return;
-                }
-                if (structural || update.selectionSet) {
-                    this.decorations = buildLivePreviewDecos(update.view, self.items);
-                }
+                // Never relayout while the caret or a drag selection moves.
+                if (update.docChanged || update.viewportChanged || syntaxTree(update.startState) !== syntaxTree(update.state) ||
+                    update.transactions.some(tr => tr.effects.some(e => e.is(setReviewEffect) || e.is(finishCompositionEffect) || e.is(setPreviewCleanEffect))))
+                    this.build(update.view);
             }
         }, {
-            decorations: v => v.decorations
+            decorations: v => v.decorations,
+            provide: plugin => EditorView.atomicRanges.of(view => view.plugin(plugin)?.atoms || Decoration.none)
         });
 
         const domEvents = EditorView.domEventHandlers({
             compositionend(_event, view) {
-                // Force a clean post-composition diff & decoration sync right after IMK commits
+                // Let CM flush the final DOM mutation before rebuilding widgets once.
+                self._pendingComposition = true;
                 requestAnimationFrame(() => {
-                    if (!self.view || self.view !== view || view.composing) return;
-                    const nextBase = view.state.field(baseDocField);
-                    const nextCur = view.state.doc.toString();
-                    self.items = diffApi.compute(nextBase, nextCur, self.items);
-                    view.dispatch({
-                        effects: [
-                            setActiveMarkEffect.of(view.state.field(activeMarkField)),
-                            setDelSideEffect.of(null)
-                        ]
-                    });
-                    const ext = self._toExternalItems(nextBase, nextCur, self.items);
-                    self.onStateChange?.({
-                        base: ext.base,
-                        current: ext.current,
-                        items: ext.items,
-                        composing: false,
-                        isHistory: false,
-                        baseChanged: false
-                    });
+                    if (self.view !== view || view.compositionStarted || !self._pendingComposition) return;
+                    view.dispatch({ effects: [finishCompositionEffect.of(null), setDelSideEffect.of(null)] });
                 });
                 return false;
             }
@@ -782,8 +918,8 @@ class MditorReviewEditor {
             const downOnDel = this._downOnDel;
             this._downOnDel = null;
 
-            if (self.view && !self.view.composing && self.view.state.selection.main.empty) {
-                const effects = [refreshPreviewEffect.of(null)];
+            if (self.view && !self.isComposing() && self.view.state.selection.main.empty) {
+                const effects = [];
                 const pos = self.view.state.selection.main.head;
                 const del = !self.view.state.field(previewCleanField) ? findDelAt(pos) : null;
                 if (del && event && typeof event.clientX === 'number') {
@@ -806,7 +942,7 @@ class MditorReviewEditor {
                         effects.push(setDelSideEffect.of({ pos, side: -1, protectedDel: false }));
                     }
                 }
-                self.view.dispatch({ effects });
+                if (effects.length) self.view.dispatch({ effects });
             }
         };
         this._boundClick = event => {
@@ -845,47 +981,69 @@ class MditorReviewEditor {
         container.addEventListener('mouseover', this._boundOver);
         container.addEventListener('mouseout', this._boundOut);
 
-        const state = EditorState.create({
-            doc: currentLF,
-            extensions: [
-                baseDocField.init(() => baseLF),
-                previewCleanField,
-                activeMarkField,
-                delSideField,
-                history({ minDepth: 200, newGroupDelay: 350 }),
-                reviewHistoryInverter,
-                reviewTrackKeymap,
-                keymap.of([...historyKeymap, ...defaultKeymap]),
-                markdown({ base: markdownLanguage }),
-                drawSelection(),
-                EditorView.lineWrapping,
-                EditorView.contentAttributes.of({ spellcheck: 'false' }),
-                reviewCanvasTheme,
-                livePlugin,
-                livePreviewPlugin,
-                domEvents
-            ]
-        });
-
+        this._extensions = [
+            reviewTrackKeymap, keymap.of([...historyKeymap, ...defaultKeymap]),
+            EditorView.mouseSelectionStyle.of((view, event) => mouseSelection(view, event, atomsFor(view), self.items)),
+            drawSelection(), EditorView.lineWrapping,
+            EditorView.contentAttributes.of({ spellcheck: 'false' }),
+            reviewCanvasTheme, livePlugin, livePreviewPlugin, domEvents, smoothNavigation
+        ];
+        const state = this._createState(baseDoc, currentDoc, initialItems, this._extensions);
         this.view = new EditorView({ state, parent: container });
         return this;
     }
 
     getBaseDoc() {
-        return this.view ? restoreLineEndings(this.view.state.field(baseDocField), this.useCRLF) : '';
+        return this._snapshot?.base.raw ?? '';
     }
 
     getCurrentDoc() {
-        return this.view ? restoreLineEndings(this.view.state.doc.toString(), this.useCRLF) : '';
+        return this._snapshot?.current.raw ?? '';
     }
 
     getItems() {
-        if (!this.view) return [];
-        return this._toExternalItems(this.view.state.field(baseDocField), this.view.state.doc.toString(), this.items).items;
+        return this._snapshot?.items ?? [];
+    }
+
+    toExternalOffset(pos) {
+        return this._snapshot?.current.external(pos) ?? pos;
+    }
+
+    toInternalOffset(pos) {
+        return this._snapshot?.current.internal(pos) ?? pos;
+    }
+
+    getSelection() {
+        if (!this.view) return null;
+        const { state } = this.view;
+        const { from, to, head, anchor } = state.selection.main;
+        const side = state.field(delSideField);
+        return { from, to, head, anchor, text: state.sliceDoc(from, to),
+            protectedDel: Boolean(from === to && side?.pos === head && side.protectedDel && !this.isPreviewClean()) };
+    }
+
+    // INTERNAL UTF-16 positions in CM's LF-normalized source, never raw file or DOM offsets.
+    replaceRange(from, to, insert) {
+        if (!this.view || this.isComposing() || typeof insert !== 'string') return false;
+        const { state } = this.view;
+        if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to > state.doc.length) return false;
+        const before = state.sliceDoc(from, to), text = toLF(insert);
+        if (before === text) return false;
+        // Prepare the projection before dispatch so undo restores IDs, authors
+        // and reasons even if this replacement removes all pending revisions.
+        const changes = replacementChanges(state, from, to, before, text);
+        const prepared = state.update({ changes });
+        const next = editSnapshot(this._snapshot, prepared.state, prepared.changes);
+        this.view.dispatch({
+            changes: prepared.changes, selection: { anchor: from + text.length },
+            effects: setReviewEffect.of({ prev: this._snapshot, next }),
+            annotations: isolateHistory.of('full'), userEvent: 'input.replace', scrollIntoView: true
+        });
+        return true;
     }
 
     isComposing() {
-        return Boolean(this.view?.composing);
+        return Boolean(this.view?.compositionStarted || this.view?.composing || this._pendingComposition);
     }
 
     canUndo() {
@@ -897,12 +1055,12 @@ class MditorReviewEditor {
     }
 
     undo() {
-        if (!this.view) return false;
+        if (!this.view || this.isComposing()) return false;
         return undo(this.view);
     }
 
     redo() {
-        if (!this.view) return false;
+        if (!this.view || this.isComposing()) return false;
         return redo(this.view);
     }
 
@@ -945,58 +1103,52 @@ class MditorReviewEditor {
         return this.view.dom.querySelector(`[data-rv-id="${CSS.escape(id)}"]`);
     }
 
-    // Apply single or bulk Accept / Reject as ONE atomic, Cmd+Z undoable CM6 transaction!
+    _restoreReview(next, changes) {
+        this.view.dispatch({
+            changes,
+            effects: setReviewEffect.of({ prev: this._snapshot, next }),
+            annotations: isolateHistory.of('full')
+        });
+    }
+
+    restoreSnapshot(baseRaw, items = []) {
+        if (!this.view || this.isComposing() || typeof baseRaw !== 'string' || !Array.isArray(items)) return false;
+        const diff = getReviewDiff();
+        const hydrated = diff.hydrateCurrentOffsets(baseRaw, items);
+        const current = diff.applyToBase(baseRaw, hydrated);
+        const prev = this.getItems();
+        const sameItems = hydrated.length === prev.length && hydrated.every((it, i) => {
+            const old = prev[i];
+            return Object.keys(it).length === Object.keys(old).length && Object.keys(it).every(key => it[key] === old[key]);
+        });
+        if (baseRaw === this.getBaseDoc() && sameItems && current === this.getCurrentDoc()) return false;
+        const text = toLF(current);
+        const changes = text === this.view.state.sliceDoc() ? undefined : { from: 0, to: this.view.state.doc.length, insert: text };
+        this._restoreReview(reviewSnapshot(baseRaw, current, hydrated), changes);
+        return true;
+    }
+
+    // Keep remaining revisions' IDs and metadata exactly as decided, rather
+    // than re-diffing against the previous, now obsolete base.
     applyDecision(ids, action) {
-        if (!this.view) return null;
-        const diffApi = getReviewDiff();
-        const prevBase = this.view.state.field(baseDocField);
-        const prevCur = this.view.state.doc.toString();
-        const res = diffApi.applyDecision(prevBase, prevCur, this.items, ids, action);
-
-        const effects = [];
-        if (res.base !== prevBase) {
-            effects.push(setBaseDocEffect.of({ prevBase, nextBase: res.base }));
-        }
-
-        const spec = {
-            annotations: isolateHistory.of('full'),
-            effects
-        };
-        if (res.current !== prevCur) {
-            const hydrated = diffApi.hydrateCurrentOffsets(prevBase, this.items);
-            const selected = new Set(typeof ids === 'string' ? [ids] : ids);
-            const changes = [];
-            for (const it of hydrated) {
-                if (selected.has(it.id)) {
-                    changes.push({ from: it.curStart, to: it.curEnd, insert: it.before });
-                }
-            }
-            if (changes.length) spec.changes = changes;
-        }
-
-        if (!spec.changes && !spec.effects.length) {
-            return this._toExternalItems(prevBase, prevCur, this.items);
-        }
-        this.view.dispatch(spec);
-        return this._toExternalItems(this.view.state.field(baseDocField), this.view.state.doc.toString(), this.items);
+        if (!this.view || this.isComposing()) return null;
+        const { base, current, items } = this._external();
+        const selected = new Set(typeof ids === 'string' ? [ids] : ids);
+        if (!items.some(it => selected.has(it.id))) return this._external();
+        const res = getReviewDiff().applyDecision(base, current, items, [...selected], action);
+        const changes = action === 'reject' ? this.items.filter(it => selected.has(it.id))
+            .map(it => ({ from: it.curStart, to: it.curEnd, insert: it.before })) : undefined;
+        this._restoreReview(reviewSnapshot(res.base, res.current, res.items), changes);
+        return this._external();
     }
 
     // Non-undoable hard sync (e.g. external file reload)
     reset(baseDoc, currentDoc, items = []) {
         if (!this.view) return;
-        this.useCRLF = baseDoc.includes('\r\n');
-        const baseLF = toLF(baseDoc);
-        const currentLF = toLF(currentDoc);
-        const diffApi = getReviewDiff();
-        const internalItems = this._toInternalItems(baseDoc, items);
-        this.items = internalItems.length
-            ? diffApi.hydrateCurrentOffsets(baseLF, internalItems)
-            : diffApi.compute(baseLF, currentLF, []);
-        this.view.dispatch({
-            changes: { from: 0, to: this.view.state.doc.length, insert: currentLF },
-            effects: resetStateEffect.of({ baseDoc: baseLF }),
-            annotations: Transaction.addToHistory.of(false)
-        });
+        this._pendingComposition = false;
+        // A non-history transaction alone leaves effect-only undo entries from
+        // the previous document alive. Recreate state, not the editor host.
+        this.view.setState(this._createState(baseDoc, currentDoc, items, this._extensions));
     }
 
     focus() {
@@ -1039,8 +1191,10 @@ class MditorReviewEditor {
         }
         this.container = null;
         this.items = [];
+        this._snapshot = this._extensions = null;
+        this._pendingComposition = false;
     }
 }
 
-window.MditorReviewEditor = MditorReviewEditor;
-export { MditorReviewEditor };
+if (typeof window !== 'undefined') window.MditorReviewEditor = MditorReviewEditor;
+export { MditorReviewEditor, buildLivePreviewDecos, buildReviewDecos, wordAt, mouseSelection, moveAcrossSyntax, deleteAcrossSyntax };

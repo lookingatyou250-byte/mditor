@@ -1,0 +1,116 @@
+/* Live review uses the reader's column, font stack, scale and theme tokens.
+   Vertical margins are deliberately absent: CM6 measures line offsetHeight,
+   which excludes margins, to hit-test characters and navigate wrapped rows. */
+#review-canvas .cm-editor {
+  font: var(--reader-font-size) / 1.8 var(--reader-font-family);
+  color: var(--text-primary);
+}
+
+#review-canvas .cm-scroller {
+  padding: 40px 40px 100px;
+  font: inherit;
+  overscroll-behavior: contain;
+  /* Typing, drag auto-scroll and CM viewport corrections must be immediate.
+     Explicit navigation animates separately, respecting reduced motion. */
+  scroll-behavior: auto;
+}
+
+#review-canvas .cm-content {
+  max-width: min(var(--content-max-width), 100%);
+  padding: 0;
+  margin: 0 auto;
+}
+
+#review-canvas .cm-line {
+  margin: 0;
+  padding: 0;
+  line-height: 1.8;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+#review-canvas .cm-lp-h {
+  line-height: 1.3 !important;
+  letter-spacing: normal;
+  font-weight: 600;
+  /* Blank source lines already provide most of the paragraph spacing. */
+  padding-block: 0.45em 0.12em !important;
+}
+
+#review-canvas .cm-lp-h1 { font-size: 2.25em; }
+#review-canvas .cm-lp-h2 { font-size: 1.75em; }
+#review-canvas .cm-lp-h3 { font-size: 1.5em; }
+#review-canvas .cm-lp-h4 { font-size: 1.25em; }
+#review-canvas .cm-lp-h5 { font-size: 1.1em; }
+#review-canvas .cm-lp-h6 { font-size: 1em; }
+
+#review-canvas :is(.cm-lp-h1, .cm-lp-h2) {
+  padding-bottom: 0.3em !important;
+}
+
+#review-canvas .cm-lp-bold {
+  font-weight: bolder;
+  color: inherit;
+}
+
+#review-canvas .cm-lp-list {
+  padding: 0 0 0.4em 2em;
+  text-indent: -1.2em;
+  line-height: 1.7;
+}
+
+#review-canvas .cm-lp-bullet {
+  display: inline-block;
+  width: 1.2em;
+  text-indent: 0;
+  margin: 0;
+  color: inherit;
+}
+
+#review-canvas .cm-lp-quote {
+  background-color: var(--bg-sidebar);
+  font-style: italic;
+  padding: 0.3em 16px;
+}
+
+#review-canvas .cm-lp-codeblock {
+  font: 14px/1.5 var(--font-mono);
+  background-color: var(--bg-code);
+  padding-inline: 16px !important;
+}
+
+#review-canvas .cm-lp-code {
+  color: var(--text-code);
+  font-size: 85%;
+  background-color: var(--bg-code-inline);
+  border: 1px solid var(--color-border);
+  padding: 0.15em 0.4em;
+}
+
+#review-canvas .cm-lp-link { border: none; }
+
+/* Revision ink must not insert little visual spaces into a word. Keep the
+   insertion caret and the underlying character boundary at the same x. */
+#review-canvas :is(.cm-rv-ins, .cm-rv-del) {
+  padding: 0;
+  margin: 0;
+  border-radius: 2px;
+}
+
+#review-canvas .cm-rv-ins :is(.cm-lp-bold, .cm-lp-code, .cm-lp-link, .cm-lp-syntax) {
+  color: inherit;
+  background-color: transparent;
+  opacity: 1;
+}
+
+@media (max-width: 768px) {
+  #review-canvas .cm-scroller { padding: 24px 24px 60px !important; }
+  #review-canvas .cm-content { max-width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #review-canvas :is(.cm-rv-ins, .cm-rv-del) {
+    transition: none;
+    animation: none;
+  }
+}

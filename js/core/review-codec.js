@@ -14,7 +14,9 @@ const badUnicode = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC
 const splitsPair = (s, n) => /[\uD800-\uDBFF]/.test(s.charAt(n - 1)) && /[\uDC00-\uDFFF]/.test(s.charAt(n));
 
 function validateItems(base, items) {
-    if (typeof base !== 'string' || base.includes('\0')) invalid();
+    // UTF-8 encoding silently writes U+FFFD for unpaired surrogates. Protect
+    // both halves of every revision, including a clean/fully accepted draft.
+    if (typeof base !== 'string' || base.includes('\0') || badUnicode.test(base)) invalid();
     if (!Array.isArray(items) || items.length > 10000) invalid();
     const sorted = [...items].sort((a, b) => (a?.start ?? -1) - (b?.start ?? -1) || (a?.end ?? -1) - (b?.end ?? -1));
     const ids = new Set();

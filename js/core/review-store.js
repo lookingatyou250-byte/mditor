@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const codec = require('./review-codec');
+const { isBinaryBuffer } = require('./fileTypes');
 
 const MiB = 1024 * 1024;
 const SOURCE_LIMIT = 20 * MiB, SIDE_LIMIT = 8 * MiB, JOURNAL_LIMIT = 2 * SIDE_LIMIT + MiB;
@@ -139,15 +140,35 @@ function load(current, requested, source) {
     disk = migrate(file, disk, legacy, items);
     return loaded(file, disk, items);
 }
-function save(current, requested, token, oldSource, newSource, items) {
+// Unlike load(), a comparison must never recover a journal or migrate a sidecar.
+function readForComparison(file) {
+    file = bound(file, file);
+    if (stat(journal(file))) fail('比较稿有待恢复的事务，请先单独打开该文件。');
+    const raw = read(file, SOURCE_LIMIT);
+    if (isBinaryBuffer(Buffer.from(raw))) fail('不能比较二进制文件。');
+    const decoded = codec.decode(raw);
+    const legacy = read(side(file), SIDE_LIMIT, true);
+    if (legacy === null) return decoded;
+    if (decoded.items.length) conflict();
+    return { base: decoded.base, items: document(file, decoded.base, legacy).items };
+}
+function save(current, requested, token, oldSource, newSource, items, beforeWrite) {
     const file = bound(current, requested);
     checkText(oldSource); checkText(newSource);
     if (stat(journal(file)) || stat(side(file))) conflict();
     const disk = read(file, SOURCE_LIMIT);
-    if (token !== makeToken(file, disk, null) || codec.decode(disk).base !== oldSource) conflict();
+    if (token !== makeToken(file, disk, null)) conflict();
+    const previous = codec.decode(disk);
+    if (previous.base !== oldSource) conflict();
     const next = codec.encode(newSource, items);
     checkText(next);
-    if (disk !== next) replace(file, next, hash(disk), SOURCE_LIMIT);
+    if (disk !== next) {
+        // Only validated, changed review saves have a preimage. replace() still
+        // checks the disk hash after the snapshot and again before the rename.
+        beforeWrite?.(file, disk, previous.items.length);
+        if (stat(journal(file)) || stat(side(file))) conflict();
+        replace(file, next, hash(disk), SOURCE_LIMIT);
+    }
     return { ok: true, token: makeToken(file, next, null), diskHash: hash(next) };
 }
 // Every non-review write/rename checks BOTH ends, including malformed or
@@ -211,4 +232,4 @@ function copyMarked(file, dest, raw) {
     }
     return makeToken(dest, raw, null);
 }
-module.exports = { load, save, decode: codec.decode, transferSource, copyMarked, guardOrdinary, guardBaseline, writeOrdinary, hash, isMarkdown, isMetadata };
+module.exports = { load, save, bound, readForComparison, decode: codec.decode, transferSource, copyMarked, guardOrdinary, guardBaseline, writeOrdinary, hash, isMarkdown, isMetadata };

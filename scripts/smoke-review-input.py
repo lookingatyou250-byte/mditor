@@ -29,7 +29,7 @@ source = (
     '5. 结束段落。\n'
 )
 
-with tempfile.TemporaryDirectory(prefix='mditor-v440-input-') as tmp, sync_playwright() as pw:
+with tempfile.TemporaryDirectory(prefix='mditor-qa-') as tmp, sync_playwright() as pw:
     doc = Path(tmp) / 'input-regression.md'
     doc.write_text(source)
     with socket.socket() as s:
@@ -38,7 +38,8 @@ with tempfile.TemporaryDirectory(prefix='mditor-v440-input-') as tmp, sync_playw
     env = os.environ.copy()
     env.pop('ELECTRON_RUN_AS_NODE', None)
     proc = subprocess.Popen(
-        [str(exe), f'--remote-debugging-port={port}', f'--user-data-dir={tmp}/profile', str(doc)],
+        [str(exe), f'--remote-debugging-port={port}', f'--user-data-dir={tmp}/profile', '--mditor-qa-hidden',
+         '--remote-debugging-address=127.0.0.1', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', str(doc)],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     try:
@@ -52,8 +53,8 @@ with tempfile.TemporaryDirectory(prefix='mditor-v440-input-') as tmp, sync_playw
             raise RuntimeError('No debugger endpoint')
 
         p = browser.contexts[0].pages[0]
-        p.wait_for_load_state('domcontentloaded')
-        p.wait_for_timeout(300)
+        p.wait_for_load_state('networkidle')
+        p.set_default_timeout(6000)
         ime = p.context.new_cdp_session(p)
         ime.send('Emulation.setFocusEmulationEnabled', {'enabled': True})
 
